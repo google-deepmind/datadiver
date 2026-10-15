@@ -39,7 +39,7 @@ def parse_task(task: str) -> ParsedTask:
 
   Args:
     task: Task specification string in the format 'dataset/prompt' (e.g.
-      'rat_bandit/cogprompt' or 'fly_bandit/comments_multisubject').
+      'example/comments' or 'example/comments_multisubject').
 
   Returns:
     A ParsedTask instance containing dataset, prompt, and multisubject.
@@ -63,8 +63,11 @@ class RunnerConfig:
 
   Attributes:
     task: Task specification string in 'dataset/prompt' format (e.g.
-      'rat_bandit/comments').
+      'example/comments').
     split: Dataset split to evaluate on (e.g. 'even', 'odd', 'train', 'test').
+    dataset_path: Optional path to a standardized dataset JSON file (or
+      'synthetic'), or None to use environment configuration or synthetic
+      fallback presets.
     api_key: Optional API key for LLM generation backends, or None to rely on
       ambient credentials in the runtime environment (e.g. GEMINI_API_KEY
       environment variable or Google LOAS/OAuth).
@@ -85,11 +88,15 @@ class RunnerConfig:
       constants.DEFAULT_MAX_SUBJECTS).
     max_restarts: Maximum optimization restarts upon failure (defaults to
       constants.DEFAULT_MAX_RESTARTS).
+    n_converged_to_best: Number of restarts that must converge to the best score
+      before early stopping (defaults to constants.DEFAULT_N_CONVERGED_TO_BEST).
     evaluation_server_target: Address of the remote gRPC evaluation server (e.g.
       'localhost:10000' or BNS path), or None to execute program evaluations
       locally in-process.
     checkpoint_interval: Number of iterations between periodic checkpoints, or
       None to use the engine's default checkpoint interval.
+    timeout: Overall wall-clock timeout in seconds for the evolution run, or
+      None to use the engine or environment default.
     optimization_mode: Optimization objective mode (OptimizationMode.FITNESS or
       OptimizationMode.COMPLEXITY; defaults to
       constants.DEFAULT_OPTIMIZATION_MODE).
@@ -105,6 +112,7 @@ class RunnerConfig:
 
   task: str
   split: str
+  dataset_path: str | None = None
   api_key: str | None = None
   config_path: str | None = None
   initial_program_path: str | None = None
@@ -113,8 +121,10 @@ class RunnerConfig:
   max_iterations: int | None = None
   max_subjects: int | str = constants.DEFAULT_MAX_SUBJECTS
   max_restarts: int = constants.DEFAULT_MAX_RESTARTS
+  n_converged_to_best: int = constants.DEFAULT_N_CONVERGED_TO_BEST
   evaluation_server_target: str | None = None
   checkpoint_interval: int | None = None
+  timeout: int | None = None
   optimization_mode: OptimizationMode | str = (
       constants.DEFAULT_OPTIMIZATION_MODE
   )

@@ -26,10 +26,10 @@ class OptimizationMode(enum.StrEnum):
 
 
 # Optimization and evaluation defaults
-DEFAULT_TASK: Final[str] = "rat_bandit/comments"
-DEFAULT_MAX_RESTARTS: Final[int] = 10
+DEFAULT_TASK: Final[str] = "example/comments"
+DEFAULT_MAX_RESTARTS: Final[int] = 5
 DEFAULT_MAX_SUBJECTS: Final[str] = "all"
-DEFAULT_N_CONVERGED_TO_BEST: Final[int] = 3
+DEFAULT_N_CONVERGED_TO_BEST: Final[int] = 2
 DEFAULT_MIN_FITNESS: Final[float] = 0.65
 DEFAULT_SCORE_MATCH_EPS: Final[float] = 1e-2
 DEFAULT_CONVERGENCE_THRESH: Final[float] = 1e-6
