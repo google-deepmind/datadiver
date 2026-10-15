@@ -37,15 +37,15 @@ class RunnersLibTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="standard",
-          task_str="rat_bandit/cogprompt",
-          expected_dataset="rat_bandit",
-          expected_prompt="cogprompt",
+          task_str="example/comments",
+          expected_dataset="example",
+          expected_prompt="comments",
           expected_multisubject=False,
       ),
       dict(
           testcase_name="multisubject",
-          task_str="fly_bandit/comments_multisubject",
-          expected_dataset="fly_bandit",
+          task_str="example/comments_multisubject",
+          expected_dataset="example",
           expected_prompt="comments",
           expected_multisubject=True,
       ),
@@ -73,13 +73,30 @@ class RunnersLibTest(parameterized.TestCase):
 
   def test_runner_config_properties(self):
     cfg = runners_lib.RunnerConfig(
-        task="rat_bandit/comments_multisubject",
+        task="example/comments_multisubject",
         split="even",
     )
-    self.assertEqual(cfg.dataset, "rat_bandit")
+    self.assertEqual(cfg.dataset, "example")
     self.assertEqual(cfg.prompt, "comments")
     self.assertTrue(cfg.multisubject)
     self.assertEqual(cfg.split, "even")
+    self.assertIsNone(cfg.dataset_path)
+    self.assertEqual(cfg.max_restarts, 5)
+    self.assertEqual(cfg.n_converged_to_best, 2)
+    self.assertIsNone(cfg.timeout)
+
+    cfg_custom = runners_lib.RunnerConfig(
+        task="example/comments",
+        split="odd",
+        dataset_path="/tmp/dataset.json",
+        max_restarts=4,
+        n_converged_to_best=3,
+        timeout=3600,
+    )
+    self.assertEqual(cfg_custom.dataset_path, "/tmp/dataset.json")
+    self.assertEqual(cfg_custom.max_restarts, 4)
+    self.assertEqual(cfg_custom.n_converged_to_best, 3)
+    self.assertEqual(cfg_custom.timeout, 3600)
 
   def test_runner_config_optimization_mode(self):
     self.assertIs(runners_lib.OptimizationMode, constants.OptimizationMode)
