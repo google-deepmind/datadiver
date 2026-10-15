@@ -1,0 +1,85 @@
+# DataDIVER OpenEvolve Default Configuration
+# Default evolution parameters for cognitive model discovery
+
+# General settings
+max_iterations: 10                    # Default maximum iterations (overridden by launcher flags)
+checkpoint_interval: 5                # Save checkpoints every N iterations
+log_level: "INFO"                     # Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+log_dir: null                         # Custom directory for logs (default: output_dir/logs)
+random_seed: 42                       # Random seed for reproducibility (null = random)
+
+# Evolution settings
+diff_based_evolution: true            # Use SEARCH/REPLACE diff-based evolution
+
+# Component configurations
+llm:
+  # Models for evolution (evaluator_models defaults to models in LLMConfig)
+  models:
+    - name: "gemini-3-flash-preview"
+      weight: 0.5
+    - name: "gemini-3.1-flash-lite"
+      weight: 0.5
+
+  # API configuration (Gemini Developer API endpoint with OpenAI compatibility)
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  api_key: ${GEMINI_API_KEY}         # Reads API key from $GEMINI_API_KEY
+
+  # Generation parameters
+  temperature: 1.0
+  top_p: 0.95
+  max_tokens: 65536
+
+  # Request parameters
+  timeout: 60
+  retries: 3
+  retry_delay: 5
+
+# Prompt configuration
+prompt:
+  template_dir: null                  # Dynamically configured to temp folder in runner.py
+  system_message: "system_message"
+  evaluator_system_message: "You are an expert code reviewer."
+
+  # Number of examples to include in the prompt
+  num_top_programs: 5                 # Number of top-performing programs to include
+  num_diverse_programs: 0             # 0 to avoid injecting OpenEvolve's diverse programs section
+
+  # Template stochasticity
+  use_template_stochasticity: true    # Use random variations in templates for diversity
+  suggest_simplification_after_chars: null  # Disable code length simplification threshold
+
+# Database configuration
+database:
+  db_path: null                       # Path to persist database (null = in-memory only)
+  in_memory: true                     # Keep database in memory for faster access
+  log_prompts: true                   # If true, log all prompts and responses into the database
+
+  # Evolutionary parameters
+  population_size: 500                # Scaled population limit (~83 programs per island for 10k steps)
+  archive_size: 25                    # MAP-Elites elite archive size (~4 top programs per island)
+  num_islands: 6                      # 6 islands for balanced parallel distribution and deep lineages
+
+  migration_interval: 40              # Migrate between islands every 40 generations
+  migration_rate: 0.08                # Fraction of top programs to migrate (0.08 = 8%)
+
+  # Feature map dimensions for MAP-Elites (diversity tracking)
+  feature_dimensions:
+    - "complexity"                    # Code length (built-in)
+    - "diversity"                     # Code diversity (built-in)
+
+  feature_bins: 7                     # 7x7 = 49 niches per island
+  diversity_reference_size: 20        # Size of reference set for diversity calculation
+
+# Evaluator configuration
+evaluator:
+  timeout: 1800                       # Sandbox execution timeout (seconds)
+  cascade_evaluation: false           # Disable cascade mode so failed evaluations report errors and retry
+  max_retries: 2                      # Retries for failed sandbox executions
+  parallel_evaluations: 4             # Number of parallel evaluations (matches sandbox replicas)
+  use_llm_feedback: false             # Disable LLM-based code quality feedback by default
+
+# Evolution trace configuration
+evolution_trace:
+  enabled: false                      # Set true to save detailed traces of program evolution
+  format: 'jsonl'
+  include_code: true                  # Keep evolved code in traces for later analysis
