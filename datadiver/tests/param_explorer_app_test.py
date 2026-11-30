@@ -1,0 +1,134 @@
+# Copyright 2026 The datadiver Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for datadiver.param_explorer interactive widget and ExplorerSession."""
+
+import pathlib
+import textwrap
+
+from absl.testing import absltest
+import datadiver
+from datadiver.library import dataset_utils
+from datadiver.library import types
+from datadiver.param_explorer import app
+from datadiver.param_explorer import explorer
+from datadiver.param_explorer import loading
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+
+class ParamExplorerAppTest(absltest.TestCase):
+
+  def tearDown(self):
+    plt.close('all')
+    super().tearDown()
+
+  def test_round_one_sig_fig_helpers(self):
+    self.assertAlmostEqual(explorer.round_down_one_sig_fig(0.0), 0.0)
+    self.assertAlmostEqual(explorer.round_up_one_sig_fig(0.0), 0.0)
+    self.assertAlmostEqual(explorer.round_down_one_sig_fig(0.37), 0.3)
+    self.assertAlmostEqual(explorer.round_up_one_sig_fig(0.37), 0.4)
+    self.assertAlmostEqual(explorer.round_down_one_sig_fig(-0.37), -0.4)
+    self.assertAlmostEqual(explorer.round_up_one_sig_fig(-0.37), -0.3)
+
+  def test_explorer_session_from_files(self):
+    tmp_dir = pathlib.Path(self.create_tempdir().full_path)
+    rng = np.random.RandomState(42)
+    sig = (
+        types.ArgSpec('choice', 'int', 2, should_shift=True),
+        types.ArgSpec('reward', 'int', 2, should_shift=True),
+    )
+    subj_0 = dataset_utils.dataset_from_dictionary(
+        {
+            'choice': rng.randint(0, 2, size=(2, 20)),
+            'reward': rng.randint(0, 2, size=(2, 20)),
+            'scalars': rng.uniform(0.2, 0.8, size=(2, 20, 2)),
+            'scalar_names': ['reward_probs0', 'reward_probs1'],
+        },
+        agent_signature=sig,
+        task_type='two_armed_bandit',
+    )
+    subj_2 = dataset_utils.dataset_from_dictionary(
+        {
+            'choice': rng.randint(0, 2, size=(2, 20)),
+            'reward': rng.randint(0, 2, size=(2, 20)),
+            'scalars': rng.uniform(0.2, 0.8, size=(2, 20, 2)),
+            'scalar_names': ['reward_probs0', 'reward_probs1'],
+        },
+        agent_signature=sig,
+        task_type='two_armed_bandit',
+    )
+    dataset = dataset_utils.merge_datasets([
+        dataset_utils.with_subject_id(subj_0, 0),
+        dataset_utils.with_subject_id(subj_2, 2),
+    ])
+    dataset_json = tmp_dir / 'sample_train.json'
+    dataset_utils.save_dataset_json(dataset, dataset_json)
+
+    model_py = tmp_dir / 'sample_models_baseline.py'
+    model_py.write_text(
+        textwrap.dedent("""\
+        import jax
+        import jax.numpy as jnp
+
+        PROGRAMS = [
+            ('Baseline', 'baseline'),
+        ]
+
+        PROGRAM_INFO = {
+            'baseline': {
+                'param_names': ['alpha', 'beta'],
+                'param_transforms': [jax.nn.sigmoid, jnp.exp],
+                'state_names': ['Q_left', 'Q_right'],
+            },
+        }
+
+        def baseline(params, agent_state, choice=None, reward=None):
+          alpha = jax.nn.sigmoid(params[0])
+          beta = jnp.exp(params[1])
+          if agent_state is None:
+            return jnp.zeros(2), jnp.zeros(2)
+          q = agent_state.at[choice].add(alpha * (reward - agent_state[choice]))
+          return beta * q, q
+        """),
+        encoding='utf-8',
+    )
+
+    fits_df = pd.DataFrame([{
+        'program_name': 'baseline',
+        'ref_id': 'baseline',
+        'title': 'sample | baseline',
+        'agent_source': model_py.read_text(encoding='utf-8'),
+        'summaries': {
+            0: {'params_full': [0.0, 0.5], 'normalized_likelihood': 0.61},
+            2: {'params_full': [-0.5, 0.8], 'normalized_likelihood': 0.64},
+        },
+    }])
+    fits_json = tmp_dir / 'sample_fits_baseline.json'
+    loading.save_fits_json(fits_json, fits_df)
+
+    session = datadiver.build_param_explorer_from_files(
+        dataset_json_path=dataset_json,
+        model_py_path=model_py,
+        fits_json_path=fits_json,
+    )
+    self.assertIsInstance(session, app.ExplorerSession)
+    self.assertIn('baseline', session._fitted_programs())
+    ui = session.show_explorer()
+    self.assertIsNotNone(ui)
+
+
+if __name__ == '__main__':
+  absltest.main()

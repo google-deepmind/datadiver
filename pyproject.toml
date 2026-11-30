@@ -15,7 +15,19 @@ keywords = []
 
 # pip dependencies of the project
 # Installed locally with `pip install -e .`
-dependencies = []
+dependencies = [
+    "chex",
+    "ipywidgets",
+    "jax",
+    "jaxlib",
+    "matplotlib",
+    "numpy",
+    "optax",
+    "pandas",
+    "scipy",
+    "seaborn",
+    "statsmodels",
+]
 
 # `version` is automatically set by flit to use `datadiver.__version__`
 dynamic = ["version"]

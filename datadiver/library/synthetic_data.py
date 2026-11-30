@@ -1,0 +1,952 @@
+# Copyright 2026 The datadiver Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Closed-loop synthetic environments and rollout generation for datadiver."""
+
+import collections
+from collections.abc import Callable, Mapping, Sequence
+import copy
+import functools
+from typing import Any
+
+import chex
+from datadiver.library import dataset_utils
+from datadiver.library import types
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+
+class NoMoreTrialsInSessionError(ValueError):
+  """Raised when stepping an environment past the end of a session."""
+
+
+class NoMoreSessionsInDatasetError(ValueError):
+  """Raised when advancing an environment past the last session."""
+
+
+class _EnvironmentPayoutMatrix:
+  """Bandit environment driven by a per-session, per-trial payout matrix."""
+
+  def __init__(
+      self,
+      payout_matrix: np.ndarray,
+      instructed_matrix: np.ndarray | None = None,
+  ):
+    self._n_arms = payout_matrix.shape[2]
+    self._payout_matrix = payout_matrix
+    self._n_sessions = payout_matrix.shape[0]
+    self._n_trials = payout_matrix.shape[1]
+
+    if instructed_matrix is not None:
+      self._instructed_matrix = instructed_matrix
+    else:
+      self._instructed_matrix = np.full(
+          (self._n_sessions, self._n_trials), np.nan
+      )
+
+    self._current_session = -1
+    self._current_trial = 0
+
+  @property
+  def n_arms(self) -> int:
+    return self._n_arms
+
+  def new_session(self) -> None:
+    self._current_session += 1
+    if self._current_session >= self._n_sessions:
+      raise NoMoreSessionsInDatasetError(
+          'No more sessions in dataset. '
+          f'Current session {self._current_session} is out of range '
+          f'[0, {self._n_sessions - 1})'
+      )
+    self._current_trial = 0
+
+  def step(self, attempted_choice: int) -> tuple[int, float | int, int]:
+    """Steps one trial, applying any instruction and returning the reward."""
+    if attempted_choice == -1:
+      return -1, -1, -1
+
+    if attempted_choice not in range(self.n_arms):
+      raise ValueError(
+          f'choice given was {attempted_choice}, but must be one of '
+          f'{list(range(self.n_arms))}.'
+      )
+
+    if self._current_trial >= self._n_trials:
+      raise NoMoreTrialsInSessionError(
+          'No more trials in session. '
+          f'Current trial {self._current_trial} is out of range '
+          f'[0, {self._n_trials})'
+      )
+
+    instruction = self._instructed_matrix[
+        self._current_session, self._current_trial
+    ]
+    instructed = not np.isnan(instruction)
+    choice = int(instruction) if instructed else attempted_choice
+    reward = self._payout_matrix[
+        self._current_session, self._current_trial, choice
+    ]
+    self._current_trial += 1
+    return choice, reward.item(), int(instructed)
+
+  @property
+  def payout(self) -> np.ndarray:
+    """Returns possible payouts for current session and trial across actions."""
+    return self._payout_matrix[
+        self._current_session, self._current_trial, :
+    ].copy()
+
+
+class PayoutMatrixObservationEnvironment(_EnvironmentPayoutMatrix):
+  """Bandit environment driven by a per-session, per-trial payout matrix.
+
+  Extends `_EnvironmentPayoutMatrix` with post-session padding masks, per-trial
+  extra observations (such as `novel_option`), and optional baited-arm reward
+  accumulation.
+  """
+
+  def __init__(
+      self,
+      payouts: np.ndarray | None = None,
+      instructed: np.ndarray | None = None,
+      padding: np.ndarray | None = None,
+      observation: Mapping[str, np.ndarray] | None = None,
+      observation_should_shift: Mapping[str, bool] | None = None,
+      *,
+      payout_matrix: np.ndarray | None = None,
+      instructed_matrix: np.ndarray | None = None,
+      padding_matrix: np.ndarray | None = None,
+      observations: Mapping[str, np.ndarray] | None = None,
+      reward_probs: np.ndarray | None = None,
+      baiting: np.ndarray | None = None,
+      rng_seed: int = 0,
+  ):
+    """Initializes the environment from session payout and context arrays.
+
+    Args:
+      payouts: Array of shape `(n_sessions, n_trials, n_arms)` containing binary
+        or scalar payouts for each arm on each trial (alias: `payout_matrix`).
+      instructed: Optional array of shape `(n_sessions, n_trials)` where `NaN`
+        indicates a free-choice trial and an integer `0..n_arms - 1` forces that
+        choice (alias: `instructed_matrix`).
+      padding: Optional boolean mask of shape `(n_sessions, n_trials)` where
+        `True` marks post-session padding trials (alias: `padding_matrix`).
+      observation: Optional mapping from observation name to per-trial array of
+        shape `(n_sessions, n_trials, ...)` (alias: `observations`).
+      observation_should_shift: Optional mapping indicating whether each
+        observation in `observation` is aligned with the next trial (`True`) or
+        the just-completed trial (`False`).
+      payout_matrix: Alias for `payouts`.
+      instructed_matrix: Alias for `instructed`.
+      padding_matrix: Alias for `padding`.
+      observations: Alias for `observation`.
+      reward_probs: Optional array of shape `(n_sessions, n_trials, n_arms)` of
+        arm reward probabilities, used when `baiting` is enabled.
+      baiting: Optional boolean array of shape `(n_sessions, n_trials)` enabling
+        baited-arm reward accumulation.
+      rng_seed: Random seed for baited-arm reward sampling.
+    """
+    raw_payouts = payouts if payouts is not None else payout_matrix
+    if raw_payouts is None:
+      raise ValueError('payouts (or payout_matrix) must be provided.')
+    resolved_payouts = np.asarray(raw_payouts).copy()
+    if resolved_payouts.ndim != 3:
+      raise ValueError(
+          f'payouts must have shape (n_sessions, n_trials, n_arms); got '
+          f'{resolved_payouts.shape}.'
+      )
+    raw_instructed = (
+        instructed if instructed is not None else instructed_matrix
+    )
+    resolved_instructed = (
+        np.asarray(raw_instructed, dtype=float).copy()
+        if raw_instructed is not None
+        else None
+    )
+    super().__init__(
+        payout_matrix=resolved_payouts,
+        instructed_matrix=resolved_instructed,
+    )
+
+    raw_padding = padding if padding is not None else padding_matrix
+    self._padding = (
+        np.asarray(raw_padding, dtype=bool).copy()
+        if raw_padding is not None
+        else None
+    )
+    raw_obs = observation if observation is not None else observations
+    self._observation: dict[str, np.ndarray] = (
+        {k: np.asarray(v).copy() for k, v in raw_obs.items()}
+        if raw_obs is not None
+        else {}
+    )
+    if observation_should_shift is None:
+      self._observation_should_shift = {k: False for k in self._observation}
+    else:
+      self._observation_should_shift = dict(observation_should_shift)
+
+    for k, field in self._observation.items():
+      if field.shape[:2] != (self._n_sessions, self._n_trials):
+        raise ValueError(
+            f'Observation {k!r} has shape {field.shape}, expected leading '
+            f'shape ({self._n_sessions}, {self._n_trials}).'
+        )
+
+    self._reward_probs = (
+        np.asarray(reward_probs, dtype=float).copy()
+        if reward_probs is not None
+        else None
+    )
+    self._baiting = (
+        np.asarray(baiting, dtype=bool).copy() if baiting is not None else None
+    )
+    self._rng = np.random.RandomState(rng_seed)
+    self._baited_rewards = np.zeros(self.n_arms, dtype=int)
+
+  @property
+  def n_sessions(self) -> int:
+    """Returns the number of sessions in the environment."""
+    return self._n_sessions
+
+  @property
+  def n_trials(self) -> int:
+    """Returns the maximum number of trials per session."""
+    return self._n_trials
+
+  @property
+  def observation_names(self) -> list[str]:
+    """Returns the names of extra per-trial observations."""
+    return list(self._observation.keys())
+
+  def new_session(self) -> None:
+    """Advances the environment to the start of the next session."""
+    if self._current_session + 1 >= self._n_sessions:
+      self._current_session = -1
+    super().new_session()
+    if self._baiting is not None and self._reward_probs is not None:
+      probs0 = np.clip(
+          self._reward_probs[self._current_session, 0], 0.0, 1.0
+      )
+      self._baited_rewards = self._rng.binomial(1, probs0)
+    else:
+      self._baited_rewards = np.zeros(self.n_arms, dtype=int)
+
+  def is_padding(self, session: int, trial: int) -> bool:
+    """Returns whether `(session, trial)` is a padded trial."""
+    if self._padding is None:
+      return False
+    return bool(self._padding[session, trial])
+
+  def current_observation(self) -> dict[str, Any]:
+    """Returns the observation dict after the most recent `step()` call.
+
+    Before trial 0 has been stepped (`_current_trial == 0`), returns only
+    observations with `observation_should_shift[k] == True` (such as
+    `novel_option` for trial 0). After trial `t` has been stepped
+    (`_current_trial == t + 1`), returns trial `t`'s value for unshifted
+    observations (such as `outcome`) and trial `t + 1`'s value for next-trial
+    observations (such as `novel_option`).
+    """
+    if self._current_trial == 0:
+      return {
+          k: v[self._current_session, 0]
+          for k, v in self._observation.items()
+          if self._observation_should_shift.get(k, False)
+      }
+    completed_trial = self._current_trial - 1
+    obs: dict[str, Any] = {}
+    for k, v in self._observation.items():
+      if self._observation_should_shift.get(k, False):
+        next_trial = completed_trial + 1
+        if next_trial < self._n_trials and not self.is_padding(
+            self._current_session, next_trial
+        ):
+          obs[k] = v[self._current_session, next_trial]
+        else:
+          obs[k] = -1 * np.ones_like(v[self._current_session, 0])
+      else:
+        obs[k] = v[self._current_session, completed_trial]
+    return obs
+
+  def step(self, attempted_choice: int) -> tuple[int, float | int, int]:
+    """Executes one environment trial and advances the trial counter.
+
+    Args:
+      attempted_choice: Action index selected by the agent (`0..n_arms - 1`).
+
+    Returns:
+      A tuple `(actual_choice, reward, instructed)` for the completed trial.
+
+    Raises:
+      NoMoreTrialsInSessionError: If the session has already ended.
+    """
+    if self._current_trial >= self._n_trials:
+      raise NoMoreTrialsInSessionError(
+          'No more trials in session. '
+          f'Current trial {self._current_trial} is out of range '
+          f'[0, {self._n_trials})'
+      )
+    if attempted_choice == -1 or self.is_padding(
+        self._current_session, self._current_trial
+    ):
+      self._current_trial += 1
+      return -1, -1, 0
+
+    is_baited = (
+        self._baiting is not None
+        and self._reward_probs is not None
+        and bool(self._baiting[self._current_session, self._current_trial])
+    )
+    if is_baited and self._reward_probs is not None:
+      self._payout_matrix[
+          self._current_session, self._current_trial, :
+      ] = self._baited_rewards
+
+    choice, reward, instructed = super().step(attempted_choice)
+
+    if is_baited and self._reward_probs is not None and choice >= 0:
+      self._baited_rewards[choice] = 0
+      if self._current_trial < self._n_trials and not self.is_padding(
+          self._current_session, self._current_trial
+      ):
+        next_probs = np.clip(
+            self._reward_probs[self._current_session, self._current_trial],
+            0.0,
+            1.0,
+        )
+        new_draws = self._rng.binomial(1, next_probs)
+        self._baited_rewards = np.maximum(self._baited_rewards, new_draws)
+
+    return choice, reward, instructed
+
+
+class TwoStepEnvironment(PayoutMatrixObservationEnvironment):
+  """Environment for the two-step decision task with common/rare transitions."""
+
+  def __init__(
+      self,
+      payouts: np.ndarray | None = None,
+      congruent: np.ndarray | None = None,
+      instructed: np.ndarray | None = None,
+      padding: np.ndarray | None = None,
+      *,
+      payout_matrix: np.ndarray | None = None,
+      instructed_matrix: np.ndarray | None = None,
+      padding_matrix: np.ndarray | None = None,
+  ):
+    """Initializes the two-step environment from payouts and congruency."""
+    if congruent is None:
+      raise ValueError('congruent must be provided for TwoStepEnvironment.')
+    outcomes = -1 * np.ones_like(congruent, dtype=int)
+    super().__init__(
+        payouts=payouts,
+        instructed=instructed,
+        padding=padding,
+        payout_matrix=payout_matrix,
+        instructed_matrix=instructed_matrix,
+        padding_matrix=padding_matrix,
+        observation={'outcome': outcomes},
+        observation_should_shift={'outcome': False},
+    )
+    self._congruent = np.asarray(congruent, dtype=bool).copy()
+
+  def current_observation(self) -> dict[str, Any]:
+    """Returns the second-stage outcome observation for the completed trial."""
+    if self._current_trial == 0:
+      return {}
+    if self._current_trial >= self._n_trials or self.is_padding(
+        self._current_session, self._current_trial
+    ):
+      return {'outcome': -1}
+    return super().current_observation()
+
+  def step(self, attempted_choice: int) -> tuple[int, float | int, int]:
+    """Steps first-stage choice, samples second-stage outcome, and gets reward."""
+    if self._current_trial >= self._n_trials:
+      raise NoMoreTrialsInSessionError(
+          'No more trials in session. '
+          f'Current trial {self._current_trial} is out of range '
+          f'[0, {self._n_trials})'
+      )
+    if attempted_choice == -1 or self.is_padding(
+        self._current_session, self._current_trial
+    ):
+      self._current_trial += 1
+      return -1, -1, 0
+
+    choice, _, instructed = super().step(attempted_choice)
+    trial = self._current_trial - 1
+    is_congruent = bool(self._congruent[self._current_session, trial])
+    outcome = choice if is_congruent else (1 - choice)
+    self._observation['outcome'][self._current_session, trial] = outcome
+    reward = self._payout_matrix[self._current_session, trial, outcome].item()
+    return choice, reward, instructed
+
+
+def convert_features_to_scalars(
+    feature_names: Sequence[str], all_features: Mapping[str, np.ndarray]
+) -> tuple[np.ndarray, list[str]]:
+  """Flattens named feature arrays into a single `scalars` tensor and names."""
+  scalar_names: list[str] = []
+  all_scalars: list[np.ndarray] = []
+  for k in feature_names:
+    feat = np.asarray(all_features[k])
+    if feat.ndim == 2:
+      feat = feat[..., None]
+    all_scalars.append(feat)
+    scalar_names.extend([f'{k}_{i}' for i in range(feat.shape[-1])])
+  merged = np.concatenate(all_scalars, axis=-1)
+  return merged, scalar_names
+
+
+def _stack_and_pad_to_n_trials(
+    key: str, arrays: Sequence[Any], n_trials: int
+) -> np.ndarray:
+  """Stacks per-session arrays and pads along axis 1 to `n_trials`."""
+  pad_value = dataset_utils.get_pad_value(key)
+  non_empty = [
+      np.asarray(arr) if len(arr) > 0 else np.empty((0,)) for arr in arrays
+  ]
+  concatenated = dataset_utils.pad_and_concatenate(
+      [np.expand_dims(arr, axis=0) for arr in non_empty],
+      axis=0,
+      pad_value=pad_value,
+  )[:, :n_trials]
+  pad_width = [(0, 0)] * concatenated.ndim
+  pad_width[1] = (0, int(n_trials - concatenated.shape[1]))
+  return np.pad(concatenated, pad_width, constant_values=pad_value)
+
+
+def _merge_scalars(
+    scalars_to_add: np.ndarray | None,
+    scalar_names_to_add: Sequence[str] | None,
+    all_scalars: np.ndarray | None,
+    scalar_names: list[str] | None,
+) -> tuple[np.ndarray | None, list[str] | None]:
+  """Merges original dataset scalars with newly recorded rollout scalars."""
+  if scalars_to_add is None or scalar_names_to_add is None:
+    return all_scalars, scalar_names
+  names_to_add = [str(s) for s in scalar_names_to_add]
+  if all_scalars is None or scalar_names is None:
+    return np.asarray(scalars_to_add), names_to_add
+  if scalars_to_add.shape[:-1] != all_scalars.shape[:-1]:
+    raise ValueError(
+        'scalars_to_add and all_scalars must have the same leading shape; got '
+        f'{scalars_to_add.shape[:-1]} vs {all_scalars.shape[:-1]}.'
+    )
+  all_scalar_arrays = [
+      all_scalars[..., i] for i in range(all_scalars.shape[-1])
+  ]
+  all_scalar_names = list(scalar_names)
+  for idx, name in enumerate(names_to_add):
+    if name not in all_scalar_names:
+      all_scalar_names.append(name)
+      all_scalar_arrays.append(scalars_to_add[..., idx])
+  return np.stack(all_scalar_arrays, axis=-1), all_scalar_names
+
+
+def _flatten_array_tree(array_tree: Any) -> np.ndarray:
+  """Flattens an arbitrary JAX/NumPy array tree into a 1D numpy array."""
+  leaves = jax.tree_util.tree_leaves(array_tree)
+  if not leaves:
+    return np.empty((0,))
+  return np.concatenate([np.asarray(x).ravel() for x in leaves])
+
+
+def _copy_array_tree(array_tree: Any) -> Any:
+  """Returns a copy of an array tree with numpy arrays."""
+  return jax.tree_util.tree_map(lambda x: np.asarray(x).copy(), array_tree)
+
+
+def environment_from_dataset(
+    dataset: types.NeuroDataset,
+    observation_names: Sequence[str] | None = None,
+    observation_should_shift: Sequence[bool] | None = None,
+    rng_seed: int = 0,
+    *,
+    task_type: types.TaskType | None = None,
+) -> PayoutMatrixObservationEnvironment:
+  """Constructs a closed-loop environment from a `NeuroDataset`.
+
+  Args:
+    dataset: Source behavioural dataset providing session dimensions, reward
+      probabilities or payouts, padding, and task-specific context.
+    observation_names: Optional explicit list of dictionary keys to expose as
+      environment observations. If `None`, configured from `task_type` /
+      `dataset.task_type`.
+    observation_should_shift: Optional list of booleans aligned with
+      `observation_names` indicating whether each observation is shifted to the
+      next trial.
+    rng_seed: Random seed for sampling unchosen-arm payouts.
+    task_type: Optional explicit task family override (defaults to
+      `dataset.task_type`).
+
+  Returns:
+    A `PayoutMatrixObservationEnvironment` (or `TwoStepEnvironment` for
+    two-step tasks).
+  """
+  dictionary = dataset.dictionary
+  choices = np.asarray(dictionary['choice'])
+  rewards = np.asarray(dictionary['reward'])
+  n_sessions, n_trials = choices.shape
+  rng = np.random.RandomState(rng_seed)
+
+  task_type = task_type if task_type is not None else dataset.task_type
+  n_arms = dataset.n_arms
+  padding = dataset_utils.padding_matrix(dictionary)
+
+  reward_probs: np.ndarray | None = None
+  payouts: np.ndarray | None = None
+
+  if 'scalars' in dictionary and 'scalar_names' in dictionary:
+    scalar_names = [str(s) for s in dictionary['scalar_names']]
+    scalars = np.asarray(dictionary['scalars'])
+    payout_inds = [
+        i for i, s in enumerate(scalar_names) if s.startswith('payout')
+    ]
+    reward_probs_inds = [
+        i for i, s in enumerate(scalar_names) if s.startswith('reward_prob')
+    ]
+    if payout_inds:
+      payouts = scalars[..., payout_inds].copy()
+    elif reward_probs_inds:
+      reward_probs = scalars[..., reward_probs_inds].astype(float).copy()
+
+  if payouts is not None:
+    n_arms = payouts.shape[-1]
+  elif reward_probs is not None:
+    n_arms = reward_probs.shape[-1]
+
+  if payouts is None and reward_probs is None:
+    # Fallback when reward_probs were not stored in scalars: estimate empirical
+    # arm reward probability per session (defaulting to 0.5).
+    reward_probs = np.full((n_sessions, n_trials, n_arms), 0.5, dtype=float)
+    for sess in range(n_sessions):
+      valid = (
+          ~padding[sess] if padding is not None else (choices[sess] != -1)
+      )
+      for arm in range(n_arms):
+        arm_mask = valid & (choices[sess] == arm)
+        if np.any(arm_mask):
+          reward_probs[sess, :, arm] = float(np.mean(rewards[sess, arm_mask]))
+
+  if payouts is None and reward_probs is not None:
+    clipped_probs = np.clip(np.nan_to_num(reward_probs, nan=0.0), 0.0, 1.0)
+    payouts = rng.binomial(1, clipped_probs).astype(int)
+    target_choices = (
+        np.asarray(dictionary['outcome'])
+        if (task_type == 'twostep' and 'outcome' in dictionary)
+        else choices
+    )
+    valid_mask = (
+        ~padding
+        if padding is not None
+        else np.ones((n_sessions, n_trials), dtype=bool)
+    )
+    for arm in range(n_arms):
+      chosen_arm = valid_mask & (target_choices == arm)
+      payouts[chosen_arm, arm] = rewards[chosen_arm].astype(int)
+    if padding is not None:
+      payouts[padding] = -1
+
+  assert payouts is not None
+
+  instructed_matrix = np.full((n_sessions, n_trials), np.nan)
+  if 'instructed' in dictionary:
+    inst_arr = np.asarray(dictionary['instructed'])
+    forced = inst_arr.astype(int) >= 1
+    instructed_matrix[forced] = choices[forced]
+
+  if task_type == 'twostep' and observation_names is None:
+    if 'congruent' in dictionary:
+      congruent = np.asarray(dictionary['congruent'], dtype=bool)
+    elif 'outcome' in dictionary:
+      congruent = choices == np.asarray(dictionary['outcome'])
+    else:
+      congruent = rng.binomial(1, 0.8, size=(n_sessions, n_trials)).astype(bool)
+    return TwoStepEnvironment(
+        payouts=payouts,
+        congruent=congruent,
+        instructed=instructed_matrix,
+        padding=padding,
+    )
+
+  observation: dict[str, np.ndarray] | None = None
+  observation_should_shift_dict: dict[str, bool] | None = None
+  if observation_names is not None:
+    observation = {k: np.asarray(dictionary[k]) for k in observation_names}
+    if observation_should_shift is not None:
+      observation_should_shift_dict = {
+          k: bool(v)
+          for k, v in zip(observation_names, observation_should_shift)
+      }
+  elif task_type == 'novelty_bandit' and 'novel_option' in dictionary:
+    observation = {'novel_option': np.asarray(dictionary['novel_option'])}
+    observation_should_shift_dict = {'novel_option': True}
+
+  baiting = (
+      np.asarray(dictionary['baiting'], dtype=bool)
+      if 'baiting' in dictionary
+      else None
+  )
+  return PayoutMatrixObservationEnvironment(
+      payouts=payouts,
+      instructed=instructed_matrix,
+      padding=padding,
+      observation=observation,
+      observation_should_shift=observation_should_shift_dict,
+      reward_probs=reward_probs,
+      baiting=baiting,
+      rng_seed=rng_seed,
+  )
+
+
+@functools.partial(jax.jit, static_argnames=('agent_fun', 'n_arms'))
+def _step_agent(
+    agent_fun: Callable[..., tuple[chex.Array, Any]],
+    n_arms: int,
+    params: chex.ArrayTree,
+    choice: Any,
+    reward: Any,
+    agent_state: Any,
+    key: chex.PRNGKey,
+    obs: Mapping[str, Any],
+) -> tuple[chex.Array, Any, chex.Array]:
+  """Steps `agent_fun` for a single trial under JIT compilation."""
+  choice_logits, next_state = agent_fun(
+      params=params,
+      choice=choice,
+      reward=reward,
+      agent_state=agent_state,
+      **obs,
+  )
+  choice_probs = jax.nn.softmax(choice_logits)
+  sampled_choice = jax.random.choice(key, jnp.arange(n_arms), p=choice_probs)
+  return sampled_choice, next_state, choice_probs
+
+
+def generate_synthetic_dataset(
+    agent_fun: Callable[..., tuple[chex.Array, Any]] | None = None,
+    agent_params: chex.ArrayTree | None = None,
+    environment: PayoutMatrixObservationEnvironment | None = None,
+    n_trials: int = 0,
+    n_sessions: int = 0,
+    rng_key: chex.PRNGKey | None = None,
+    init_agent_state: Any = None,
+    reward_attr_name: str | None = 'payout',
+    trial_class: type[types.BanditTrial] | None = None,
+    scalars_to_add: np.ndarray | None = None,
+    scalar_names_to_add: Sequence[str] | None = None,
+    add_probs_and_state_to_scalars: bool = False,
+    *,
+    agentfun: Callable[..., tuple[chex.Array, Any]] | None = None,
+    agent_signature: Sequence[types.ArgSpec] | None = None,
+    task_type: types.TaskType | None = None,
+) -> types.NeuroDataset:
+  """Generates a closed-loop synthetic `NeuroDataset` by rolling out `agent_fun`.
+
+  Args:
+    agent_fun: Choice prediction model callable accepting keyword arguments
+      `params`, `choice`, `reward`, `agent_state`, and any environment
+      observations (alias: `agentfun`).
+    agent_params: Parameter vector or PyTree passed to `agent_fun`.
+    environment: Closed-loop task environment.
+    n_trials: Number of trials per session.
+    n_sessions: Number of sessions to simulate.
+    rng_key: JAX PRNGKey for stochastic action sampling.
+    init_agent_state: Initial agent state at trial 0 (defaults to `None`).
+    reward_attr_name: Environment attribute to record (e.g. `'payout'`), or
+      `None` to skip.
+    trial_class: Optional `BanditTrial` subclass for session trials.
+    scalars_to_add: Optional array of scalars from the reference dataset (such
+      as `reward_probs`) to include in the synthetic dataset.
+    scalar_names_to_add: Names corresponding to the last dimension of
+      `scalars_to_add`.
+    add_probs_and_state_to_scalars: Whether to append simulated `choice_prob`
+      and `agent_state` trajectories to `scalars`.
+    agentfun: Alias for `agent_fun`.
+    agent_signature: Optional sequence of `ArgSpec` used to format next-choice
+      prediction inputs and targets on the returned `NeuroDataset`.
+    task_type: Task family to record on the returned NeuroDataset.
+
+  Returns:
+    A synthetic `NeuroDataset`.
+  """
+  resolved_agent_fun = agent_fun if agent_fun is not None else agentfun
+  if resolved_agent_fun is None:
+    raise ValueError('agent_fun (or agentfun) must be provided.')
+  if environment is None or rng_key is None:
+    raise ValueError('environment and rng_key must be provided.')
+
+  env = copy.deepcopy(environment)
+  n_arms = env.n_arms
+
+  if scalars_to_add is not None:
+    if scalar_names_to_add is None:
+      raise ValueError(
+          'scalars_to_add was provided without scalar_names_to_add.'
+      )
+    if scalars_to_add.shape[-1] != len(scalar_names_to_add):
+      raise ValueError(
+          'scalars_to_add last dimension must match len(scalar_names_to_add).'
+      )
+    scalars_to_add = np.asarray(scalars_to_add)[:n_sessions, :n_trials, :]
+
+  all_choices = np.full(
+      (n_sessions, n_trials), dataset_utils.get_pad_value('choice'), dtype=int
+  )
+  all_rewards = np.full(
+      (n_sessions, n_trials), dataset_utils.get_pad_value('reward'), dtype=float
+  )
+  all_padding = np.full(
+      (n_sessions, n_trials), dataset_utils.get_pad_value('padding'), dtype=bool
+  )
+  all_instructed = np.full(
+      (n_sessions, n_trials),
+      dataset_utils.get_pad_value('instructed'),
+      dtype=bool,
+  )
+
+  feature_keys = ['choice_prob', 'agent_state']
+  if reward_attr_name is not None:
+    feature_keys.append(reward_attr_name)
+  scalar_feature_names = list(feature_keys)
+  for obs_name in env.observation_names:
+    feature_keys.append(obs_name)
+
+  all_features: dict[str, list[list[Any]]] = collections.OrderedDict(
+      (k, []) for k in feature_keys
+  )
+  agent_state_shape: tuple[int, ...] = (1,)
+  reward_type: type[int] | type[float] = int
+  reward_type_is_set = False
+
+  for session in range(n_sessions):
+    env.new_session()
+    for k in all_features:
+      all_features[k].append([])
+
+    choice, reward = None, None
+    agent_state = init_agent_state
+    obs = env.current_observation()
+    for k, v in obs.items():
+      all_features[k][session].append(v)
+
+    for trial in range(n_trials):
+      if env.is_padding(session, trial):
+        break
+
+      if reward_attr_name is not None:
+        all_features[reward_attr_name][session].append(
+            np.asarray(getattr(env, reward_attr_name)).copy()
+        )
+
+      rng_key, subkey = jax.random.split(rng_key)
+      if trial == 0:
+        choice_prob = np.ones(n_arms, dtype=np.float32) / n_arms
+        attempted_choice = int(jax.random.choice(subkey, np.arange(n_arms)))
+        agent_state = init_agent_state
+        flat_state = (
+            _flatten_array_tree(agent_state)
+            if agent_state is not None
+            else None
+        )
+      else:
+        attempted_choice_arr, agent_state, choice_prob_arr = _step_agent(
+            resolved_agent_fun,
+            n_arms,
+            agent_params,
+            choice,
+            reward,
+            agent_state,
+            subkey,
+            obs,
+        )
+        attempted_choice = int(attempted_choice_arr)
+        choice_prob = np.asarray(choice_prob_arr).copy()
+        agent_state = _copy_array_tree(agent_state)
+        flat_state = (
+            _flatten_array_tree(agent_state)
+            if agent_state is not None
+            else None
+        )
+        if flat_state is not None:
+          agent_state_shape = flat_state.shape
+
+      all_features['choice_prob'][session].append(choice_prob)
+      all_features['agent_state'][session].append(flat_state)
+
+      choice, reward, instructed = env.step(attempted_choice)
+      obs = env.current_observation()
+      if not reward_type_is_set:
+        reward_type = float if isinstance(reward, float) else int
+        reward_type_is_set = True
+
+      all_choices[session, trial] = choice
+      all_rewards[session, trial] = reward
+      all_instructed[session, trial] = instructed == 1
+      all_padding[session, trial] = False
+
+      for k, v in obs.items():
+        all_features[k][session].append(v)
+
+  for session_states in all_features['agent_state']:
+    for j, state_val in enumerate(session_states):
+      if state_val is None:
+        session_states[j] = np.full(
+            agent_state_shape, np.nan, dtype=np.float32
+        )
+
+  stacked_features = {
+      key: _stack_and_pad_to_n_trials(key, values, n_trials)
+      for key, values in all_features.items()
+  }
+  all_ignores = np.logical_or(all_padding, all_instructed)
+
+  dataset_dict: dict[str, Any] = {
+      'choice': np.asarray(all_choices, dtype=int),
+      'reward': np.asarray(all_rewards, dtype=reward_type),
+      'instructed': np.asarray(all_instructed, dtype=bool),
+      'padding': np.asarray(all_padding, dtype=bool),
+      'ignore': all_ignores,
+  }
+  dataset_dict.update(stacked_features)
+
+  if add_probs_and_state_to_scalars:
+    all_scalars, scalar_names = convert_features_to_scalars(
+        scalar_feature_names, stacked_features
+    )
+  else:
+    all_scalars, scalar_names = None, None
+
+  all_scalars, scalar_names = _merge_scalars(
+      scalars_to_add, scalar_names_to_add, all_scalars, scalar_names
+  )
+  if all_scalars is not None and scalar_names is not None:
+    dataset_dict['scalars'] = all_scalars
+    dataset_dict['scalar_names'] = scalar_names
+
+  return dataset_utils.dataset_from_dictionary(
+      dataset_dict,
+      agent_signature=agent_signature,
+      task_type=task_type,
+      trial_class=trial_class,
+  )
+
+
+def generate_crossfold_validation_dataset(
+    agentfun: Callable[..., tuple[chex.Array, chex.ArrayTree]],
+    params_to_apply_to_dataset_1: chex.ArrayTree,
+    params_to_apply_to_dataset_0: chex.ArrayTree,
+    dataset0: types.NeuroDataset,
+    dataset1: types.NeuroDataset,
+    rng_key: chex.PRNGKey,
+    environment_from_dataset_fn: Callable[
+        [types.NeuroDataset, int],
+        Any,
+    ],
+    trial_class: type[types.BanditTrial] = types.BanditTrial,
+    init_agent_state: chex.ArrayTree | None = None,
+    add_probs_and_state_to_scalars: bool = False,
+    include_original_scalars: bool = False,
+) -> types.NeuroDataset:
+  """Generates a crossfold validation dataset from two dataset folds."""
+  subkey0, subkey1 = jax.random.split(rng_key, 2)
+  scalar_names_to_add = (
+      dataset1.dictionary['scalar_names'] if include_original_scalars else None
+  )
+
+  def _run_fold(ds, params, key):
+    env = environment_from_dataset_fn(ds, 0)
+    n_sessions, n_trials = ds.dictionary['reward'].shape
+    scalars = ds.dictionary['scalars'] if include_original_scalars else None
+    return generate_synthetic_dataset(
+        agent_fun=agentfun,
+        agent_params=params,
+        environment=env,
+        n_trials=n_trials,
+        n_sessions=n_sessions,
+        rng_key=key,
+        reward_attr_name='payout',
+        trial_class=trial_class,
+        init_agent_state=init_agent_state,
+        add_probs_and_state_to_scalars=add_probs_and_state_to_scalars,
+        scalars_to_add=scalars,
+        scalar_names_to_add=scalar_names_to_add,
+    )
+
+  synth_dataset_1 = _run_fold(dataset1, params_to_apply_to_dataset_1, subkey0)
+  synth_dataset_0 = _run_fold(dataset0, params_to_apply_to_dataset_0, subkey1)
+  return dataset_utils.zipper_merge_datasets(synth_dataset_0, synth_dataset_1)
+
+
+def simulate_dataset(
+    dataset: types.NeuroDataset,
+    agent_fun: Callable[..., tuple[chex.Array, Any]],
+    agent_params: chex.ArrayTree,
+    *,
+    seed: int = 0,
+    include_original_scalars: bool = True,
+    add_probs_and_state_to_scalars: bool = False,
+) -> types.NeuroDataset:
+  """Simulates a synthetic dataset matched to the sessions of `dataset`.
+
+  Args:
+    dataset: Reference `NeuroDataset` whose environment payouts, session
+      lengths, and forced choices are used to drive the simulation.
+    agent_fun: Choice prediction model callable.
+    agent_params: Fitted parameter vector or PyTree for `agent_fun`.
+    seed: Random seed for both environment payout sampling and agent rollouts.
+    include_original_scalars: Whether to copy `scalars` and `scalar_names` from
+      `dataset` into the returned synthetic dataset.
+    add_probs_and_state_to_scalars: Whether to append simulated choice
+      probabilities and agent states to `scalars`.
+
+  Returns:
+    A simulated `NeuroDataset` with the same shape as `dataset`.
+  """
+  env = environment_from_dataset(dataset, rng_seed=seed)
+  n_sessions, n_trials = dataset.dictionary['choice'].shape
+  scalars_to_add = None
+  scalar_names_to_add = None
+  if (
+      include_original_scalars
+      and 'scalars' in dataset.dictionary
+      and 'scalar_names' in dataset.dictionary
+  ):
+    scalars_to_add = np.asarray(dataset.dictionary['scalars'])
+    scalar_names_to_add = [str(s) for s in dataset.dictionary['scalar_names']]
+
+  synth = generate_synthetic_dataset(
+      agent_fun=agent_fun,
+      agent_params=agent_params,
+      environment=env,
+      n_trials=n_trials,
+      n_sessions=n_sessions,
+      rng_key=jax.random.PRNGKey(seed),
+      scalars_to_add=scalars_to_add,
+      scalar_names_to_add=scalar_names_to_add,
+      add_probs_and_state_to_scalars=add_probs_and_state_to_scalars,
+      agent_signature=dataset.agent_signature,
+      task_type=dataset.task_type,
+  )
+  synth.has_subject_index = dataset.has_subject_index
+  for extra_key in ('congruent', 'baiting', 'subject_id'):
+    if extra_key in dataset.dictionary and extra_key not in synth.dictionary:
+      synth.dictionary[extra_key] = np.asarray(
+          dataset.dictionary[extra_key]
+      ).copy()
+  return synth

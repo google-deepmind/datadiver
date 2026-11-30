@@ -1,0 +1,182 @@
+# Copyright 2026 The datadiver Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from absl.testing import absltest
+from absl.testing import parameterized
+from datadiver.library import dataset_utils
+from datadiver.library import synthetic_data
+from datadiver.library import types
+import jax.numpy as jnp
+import numpy as np
+
+
+def _two_armed_agent(*, choice, reward, params, agent_state, **unused_kwargs):
+  del unused_kwargs
+  if agent_state is None:
+    agent_state = jnp.zeros((2,))
+  updated = agent_state.at[choice].set(
+      agent_state[choice] + params[0] * (reward - agent_state[choice])
+  )
+  logits = params[1] * updated
+  return logits, updated
+
+
+def _novelty_agent(
+    *, choice, reward, novel_option, params, agent_state, **unused_kwargs
+):
+  del choice, reward, unused_kwargs
+  if agent_state is None:
+    agent_state = jnp.zeros((3,))
+  logits = agent_state.at[2].add(params[0] * novel_option)
+  return logits, agent_state
+
+
+def _twostep_agent(
+    *, choice, reward, outcome, params, agent_state, **unused_kwargs
+):
+  del choice, unused_kwargs
+  if agent_state is None:
+    agent_state = jnp.zeros((2,))
+  updated = agent_state.at[outcome].add(params[0] * (2 * reward - 1))
+  return updated, updated
+
+
+class SyntheticDataTest(parameterized.TestCase):
+
+  def test_simulate_two_armed_bandit_with_baiting_and_instructed(self):
+    dictionary = {
+        'choice': np.array([[0, 1, 0, -1], [1, 1, 0, 1]], dtype=int),
+        'reward': np.array([[1, 0, 1, -1], [0, 1, 0, 1]], dtype=int),
+        'padding': np.array(
+            [[False, False, False, True], [False, False, False, False]]
+        ),
+        'ignore': np.array(
+            [[False, True, False, True], [False, False, False, False]]
+        ),
+        'instructed': np.array(
+            [[False, True, False, False], [False, False, False, False]]
+        ),
+        'baiting': np.ones((2, 4), dtype=bool),
+        'scalars': np.full((2, 4, 2), 0.5, dtype=np.float32),
+        'scalar_names': ['reward_probs0', 'reward_probs1'],
+    }
+    sig = (
+        types.ArgSpec('choice', 'int', 2, should_shift=True),
+        types.ArgSpec('reward', 'int', 2, should_shift=True),
+    )
+    real_ds = dataset_utils.dataset_from_dictionary(
+        dictionary, agent_signature=sig, task_type='two_armed_bandit'
+    )
+    synth_ds = synthetic_data.simulate_dataset(
+        real_ds,
+        _two_armed_agent,
+        jnp.array([0.3, 2.0]),
+        seed=42,
+        add_probs_and_state_to_scalars=True,
+    )
+    self.assertEqual(synth_ds.dictionary['choice'].shape, (2, 4))
+    # Trial 3 of session 0 is padded (-1).
+    self.assertEqual(synth_ds.dictionary['choice'][0, 3], -1)
+    # Trial 1 of session 0 was instructed to choose arm 1.
+    self.assertEqual(synth_ds.dictionary['choice'][0, 1], 1)
+    self.assertTrue(synth_ds.dictionary['instructed'][0, 1])
+    self.assertLen(synth_ds.sessions[0].trials, 3)
+
+  def test_simulate_novelty_bandit(self):
+    sig = (
+        types.ArgSpec('choice', 'int', 3, should_shift=True),
+        types.ArgSpec('reward', 'int', 2, should_shift=True),
+        types.ArgSpec('novel_option', 'int', 2, should_shift=False),
+    )
+    dictionary = {
+        'choice': np.array([[0, 2, 1, 2]], dtype=int),
+        'reward': np.array([[1, 1, 0, 1]], dtype=int),
+        'novel_option': np.array([[0, 1, 0, 1]], dtype=int),
+        'ignore': np.zeros((1, 4), dtype=bool),
+        'padding': np.zeros((1, 4), dtype=bool),
+        'scalars': np.full((1, 4, 3), 0.4, dtype=np.float32),
+        'scalar_names': ['reward_probs0', 'reward_probs1', 'reward_probs2'],
+    }
+    real_ds = dataset_utils.dataset_from_dictionary(
+        dictionary, agent_signature=sig, task_type='novelty_bandit'
+    )
+    synth_ds = synthetic_data.simulate_dataset(
+        real_ds,
+        _novelty_agent,
+        jnp.array([1.5]),
+        seed=7,
+    )
+    self.assertEqual(synth_ds.dictionary['choice'].shape, (1, 4))
+    np.testing.assert_array_equal(
+        synth_ds.dictionary['novel_option'], dictionary['novel_option']
+    )
+
+  def test_simulate_twostep(self):
+    sig = (
+        types.ArgSpec('choice', 'int', 2, should_shift=True),
+        types.ArgSpec('reward', 'int', 2, should_shift=True),
+        types.ArgSpec('outcome', 'int', 2, should_shift=True),
+    )
+    dictionary = {
+        'choice': np.array([[0, 1, 0, 1]], dtype=int),
+        'reward': np.array([[1, 0, 1, 0]], dtype=int),
+        'outcome': np.array([[0, 0, 0, 1]], dtype=int),
+        'congruent': np.array([[True, False, True, True]], dtype=bool),
+        'ignore': np.zeros((1, 4), dtype=bool),
+        'padding': np.zeros((1, 4), dtype=bool),
+        'scalars': np.full((1, 4, 2), 0.6, dtype=np.float32),
+        'scalar_names': ['reward_probs0', 'reward_probs1'],
+    }
+    real_ds = dataset_utils.dataset_from_dictionary(
+        dictionary, agent_signature=sig, task_type='twostep'
+    )
+    synth_ds = synthetic_data.simulate_dataset(
+        real_ds,
+        _twostep_agent,
+        jnp.array([0.8]),
+        seed=11,
+    )
+    self.assertIn('outcome', synth_ds.dictionary)
+    # Outcome equals choice if congruent, else 1 - choice.
+    choices = synth_ds.dictionary['choice'][0]
+    outcomes = synth_ds.dictionary['outcome'][0]
+    self.assertEqual(outcomes[0], choices[0])
+    self.assertEqual(outcomes[1], 1 - choices[1])
+    self.assertEqual(outcomes[2], choices[2])
+
+  def test_environment_from_dataset_handles_nan_padded_reward_probs(self):
+    sig = (
+        types.ArgSpec('choice', 'int', 2, should_shift=True),
+        types.ArgSpec('reward', 'int', 2, should_shift=True),
+    )
+    reward_probs = np.full((1, 4, 2), 0.7, dtype=np.float32)
+    reward_probs[0, 3, :] = np.nan
+    dictionary = {
+        'choice': np.array([[0, 1, 0, -1]], dtype=int),
+        'reward': np.array([[1, 0, 1, -1]], dtype=int),
+        'ignore': np.array([[False, False, False, True]], dtype=bool),
+        'padding': np.array([[False, False, False, True]], dtype=bool),
+        'scalars': reward_probs,
+        'scalar_names': ['reward_probs0', 'reward_probs1'],
+    }
+    real_ds = dataset_utils.dataset_from_dictionary(
+        dictionary, agent_signature=sig, task_type='two_armed_bandit'
+    )
+    env = synthetic_data.environment_from_dataset(real_ds, rng_seed=0)
+    self.assertEqual(env._payout_matrix.shape, (1, 4, 2))
+    self.assertTrue(np.all(env._payout_matrix[0, 3, :] == -1))
+
+
+if __name__ == '__main__':
+  absltest.main()

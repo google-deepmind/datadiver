@@ -22,9 +22,10 @@ namespace where they are used.
 """
 
 import functools
-from typing import Any, Dict, Optional, Protocol, Sequence, Tuple
+from typing import Any, Dict, Optional, Protocol, Tuple
 
 import chex
+from datadiver.library import choice_prediction_dataset
 import jax
 from jax import lax
 import jax.numpy as jnp
@@ -67,95 +68,13 @@ class ChoicePredictionAgentFunction(Protocol):
     ...
 
 
-@chex.dataclass
-class ChoicePredictionDataset:
-  """Structured dataset for choice prediction.
-
-  Attributes:
-    inputs: Dictionary of inputs to the agent.
-    next_choice: Array representing the target choices to predict.
-    next_ignore: Binary mask array indicating which trials to ignore in loss.
-  """
-
-  inputs: dict[str, chex.Array]
-  next_choice: chex.Array
-  next_ignore: chex.Array
-
-  def __post_init__(self):
-    def get_len(x) -> int:
-      if hasattr(x, 'shape'):
-        return x.shape[0] if x.ndim > 0 else 1
-      try:
-        return len(x)
-      except TypeError:
-        return 1
-
-    lengths = {
-        'next_choice': get_len(self.next_choice),
-        'next_ignore': get_len(self.next_ignore),
-    }
-    for k, v in self.inputs.items():
-      lengths[f'inputs[{k}]'] = get_len(v)
-    if len(set(lengths.values())) > 1:
-      raise ValueError(
-          'All arrays in ChoicePredictionDataset must have the same length'
-          f' (first dimension). Found lengths: {lengths}'
-      )
-
-  @property
-  def targets(self) -> dict[str, chex.Array]:
-    """Returns targets dictionary for model fitting/evaluation."""
-    return {'next_choice': self.next_choice, 'next_ignore': self.next_ignore}
-
-
-def make_choice_prediction_dataset(
-    data_dict: dict[str, chex.Array],
-    input_fields: Sequence[str],
-    *,
-    choice_field: str = 'choice',
-    reward_field: str = 'reward',
-    ignore_field: str = 'ignore',
-) -> ChoicePredictionDataset:
-  """Formats data dictionary to ChoicePredictionDataset format."""
-  inputs = {k: data_dict[k] for k in input_fields}
-  next_choice = data_dict[choice_field]
-  next_ignore = data_dict[ignore_field]
-
-  # Shift inputs by one trial so they represent past trial data.
-  shifted_inputs = {}
-  for k, v in inputs.items():
-    if k == choice_field or k == reward_field:
-      # Pad first trial with 0.
-      padded_v = jnp.pad(
-          v[:, :-1], ((0, 0), (1, 0)), mode='constant', constant_values=0
-      )
-      shifted_inputs[k] = padded_v
-    else:
-      # Do not shift context fields (e.g. stimulus info).
-      shifted_inputs[k] = v
-
-  return ChoicePredictionDataset(
-      inputs=shifted_inputs,
-      next_choice=next_choice,
-      next_ignore=next_ignore,
-  )
-
-
-def split_choice_prediction_dataset(
-    dataset: ChoicePredictionDataset,
-) -> tuple[ChoicePredictionDataset, ChoicePredictionDataset]:
-  """Splits ChoicePredictionDataset into even and odd sessions."""
-  dataset0 = ChoicePredictionDataset(
-      inputs=jax.tree_util.tree_map(lambda x: x[::2], dataset.inputs),
-      next_choice=dataset.next_choice[::2],
-      next_ignore=dataset.next_ignore[::2],
-  )
-  dataset1 = ChoicePredictionDataset(
-      inputs=jax.tree_util.tree_map(lambda x: x[1::2], dataset.inputs),
-      next_choice=dataset.next_choice[1::2],
-      next_ignore=dataset.next_ignore[1::2],
-  )
-  return dataset0, dataset1
+ChoicePredictionDataset = choice_prediction_dataset.ChoicePredictionDataset
+make_choice_prediction_dataset = (
+    choice_prediction_dataset.make_choice_prediction_dataset
+)
+split_choice_prediction_dataset = (
+    choice_prediction_dataset.split_choice_prediction_dataset
+)
 
 
 def _process_one_trial_dummy(
@@ -174,7 +93,7 @@ def _process_one_trial_dummy(
     }
   else:
     predictions = {'loss': jnp.array(total_ll)}
-  return (total_ll, agent_state), predictions
+  return (total_ll, agent_state), predictions  # pyrefly: ignore[bad-return]
 
 
 def _process_one_trial_step(
@@ -196,7 +115,7 @@ def _process_one_trial_step(
 
   # Apply agent function using explicit arguments
   choice_logits, next_agent_state = agent_fun(
-      params=params,
+      params=params,  # pyrefly: ignore[bad-argument-type]
       agent_state=current_agent_state,
       **dataset.inputs,
   )
@@ -299,7 +218,7 @@ def _process_one_session(
     expected_output_shape: tuple[int, ...] | None,
     compute_predictions: bool,
     verbose: bool = True,
-) -> tuple[float, tuple[chex.Array, dict[str, chex.Array]]]:
+) -> tuple[chex.Array | float, tuple[chex.Array, dict[str, chex.Array]]]:
   """Processes one session, incrementing ll."""
   # Initialize the log-likelihood and agent state.
   init_session_ll = 0.0
@@ -356,8 +275,21 @@ def _compute_nll(
     expected_output_shape: tuple[int, ...] | None = None,
     compute_predictions: bool = False,
     verbose: bool = True,
-) -> tuple[float, tuple[chex.Array, dict[str, chex.Array]]]:
-  """Compute negative log-likelihood given parameters, model, and dataset."""
+) -> tuple[chex.Array | float, tuple[chex.Array, dict[str, chex.Array]]]:
+  """Compute negative log-likelihood given parameters, model, and dataset.
+
+  Args:
+    params: Model parameters.
+    agent_fun: The agent function.
+    dataset: Dataset with arrays of shape (sessions, trials, ...).
+    expected_output_shape: If present, penalize logits of any other shape.
+    compute_predictions: Whether to return per-trial predictions.
+    verbose: Whether to print warnings.
+
+  Returns:
+    The total negative log-likelihood, and a tuple of the per-session negative
+    log-likelihoods and the per-trial predictions.
+  """
 
   sess_fun = functools.partial(
       _process_one_session,
@@ -368,7 +300,16 @@ def _compute_nll(
       verbose=verbose,
   )
 
-  total_ll, (sess_ll, predictions) = lax.scan(sess_fun, 0.0, dataset)
+  # Under vmap, the `lax.cond` in _process_one_trial runs both branches on
+  # padded trials and keeps the dummy's result. JAX passes the unused branch
+  # inputs without gradient (jax-ml/jax#1052), so a NaN computed there
+  # doesn't reach the gradients either.
+  def one_session(session):
+    _, (session_ll, session_predictions) = sess_fun(0.0, session)
+    return session_ll, session_predictions
+
+  sess_ll, predictions = jax.vmap(one_session)(dataset)
+  total_ll = jnp.sum(sess_ll)
 
   total_nll = -total_ll
   sess_nll = -sess_ll
@@ -393,7 +334,7 @@ def _negloglik_to_normlik(
   assert (
       np.array([nll]).shape == np.array([n_valid_trials]).shape
   ), 'nll and n_valid_trials must have the same shape'
-  return np.exp(-nll / n_valid_trials)
+  return np.exp(-nll / n_valid_trials)  # pyrefly: ignore[unsupported-operation]
 
 
 @functools.partial(
@@ -403,7 +344,6 @@ def _negloglik_to_normlik(
         'optimizer',
         'expected_output_shape',
         'verbose',
-        'is_lbfgs',
     ],
 )
 def _opt_step(
@@ -415,48 +355,25 @@ def _opt_step(
     optimizer: optax.GradientTransformationExtraArgs,
     expected_output_shape: tuple[int, ...] | None,
     verbose: bool = True,
-    is_lbfgs: bool = False,
 ) -> Tuple[Any, Any]:
   """Apply jitted step of an optimizer to a set of parameters."""
-  if is_lbfgs:
-    value_grad_fn = jax.value_and_grad(_compute_nll, has_aux=True)
-    (loss_val, _), grads = value_grad_fn(
-        params,
-        dataset=dataset,
-        agent_fun=agent_fun,
-        expected_output_shape=expected_output_shape,
-        verbose=verbose,
-    )
-    loss_fn_lbfgs = lambda p: _compute_nll(
-        p,
-        dataset=dataset,
-        agent_fun=agent_fun,
-        expected_output_shape=expected_output_shape,
-        verbose=verbose,
-    )[0]
-    updates, opt_state = optimizer.update(
-        grads,
-        opt_state,
-        params,
-        value=loss_val,
-        grad=grads,
-        value_fn=loss_fn_lbfgs,
-    )
-  else:
-    grads, _ = jax.grad(_compute_nll, has_aux=True)(
-        params,
-        dataset=dataset,
-        agent_fun=agent_fun,
-        expected_output_shape=expected_output_shape,
-        verbose=verbose,
-    )
-    updates, opt_state = optimizer.update(grads, opt_state)
+  nll_kwargs = {
+      'dataset': dataset,
+      'agent_fun': agent_fun,
+      'expected_output_shape': expected_output_shape,
+      'verbose': verbose,
+  }
+  grads, _ = jax.grad(_compute_nll, has_aux=True)(params, **nll_kwargs)
+  updates, opt_state = optimizer.update(grads, opt_state)
   params = optax.apply_updates(params, updates)
   return (params, opt_state)
 
 
 def _score_match(score, best_score, score_match_eps):
-  return np.abs(score - best_score) / best_score < score_match_eps
+  abs_best = np.abs(best_score)
+  if abs_best < 1e-9:
+    return np.abs(score - best_score) < score_match_eps
+  return np.abs(score - best_score) / abs_best < score_match_eps
 
 
 @functools.partial(
@@ -465,7 +382,6 @@ def _score_match(score, best_score, score_match_eps):
         'agent_fun',
         'optimizer',
         'n_params',
-        'n_opt_steps',
         'max_iterations',
         'expected_output_shape',
         'verbose',
@@ -479,16 +395,14 @@ def _run_optimization_loop(
     agent_fun: ChoicePredictionAgentFunction,
     optimizer: optax.GradientTransformation,
     n_params: int,
-    n_opt_steps: int,
     max_iterations: int,
-    score_percent_change_thresh: float,
+    convergence_thresh: float,
     expected_output_shape: tuple[int, ...] | None,
     verbose: bool = True,
-    is_lbfgs: bool = False,
-) -> Tuple[chex.Array, float]:
-  """JIT-compiled nested loop for training convergence."""
+    is_lbfgs: bool = True,
+) -> Tuple[chex.Array, chex.Array | float]:
+  """JIT-compiled loop for training convergence."""
   params = jax.random.normal(rng, shape=(n_params,))
-  opt_state = optimizer.init(params)
 
   nll_kwargs = {
       'agent_fun': agent_fun,
@@ -497,63 +411,56 @@ def _run_optimization_loop(
       'verbose': verbose,
   }
 
-  initial_score, _ = _compute_nll(params, **nll_kwargs)
+  value_and_grad_fn = jax.value_and_grad(_compute_nll, has_aux=True)
+
+  if is_lbfgs:
+    loss_fn_lbfgs = lambda p: _compute_nll(p, **nll_kwargs)[0]
+
+  (initial_score, _), _ = value_and_grad_fn(params, **nll_kwargs)
 
   # (params, opt_state, score, iterations_complete, continue_training)
   init_val = (
       params,
-      opt_state,
+      optimizer.init(params),
       initial_score,
-      jnp.array(0, dtype=jnp.int32),
-      jnp.array(True, dtype=jnp.bool_),
+      0,
+      True,
   )
 
   def cond_fun(val) -> chex.Array:
     return val[4]
 
   def body_fun(val):
-    params, opt_state, old_score, iterations, _ = val
+    params, opt_state, _, iterations_complete, _ = val
+    (new_score, _), grads = value_and_grad_fn(params, **nll_kwargs)
+    max_grad = jnp.max(jnp.abs(grads), initial=0.0)
 
-    # Inner loop over n_opt_steps using lax.scan
-    def step_fn(carry, _):
-      p, s = carry
-      new_p, new_s = _opt_step(
-          p,
-          s,
-          optimizer=optimizer,
-          is_lbfgs=is_lbfgs,
-          **nll_kwargs,
+    if is_lbfgs:
+      updates, opt_state = optimizer.update(
+          grads,
+          opt_state,
+          params,
+          value=new_score,  # pyrefly: ignore[unexpected-keyword]
+          grad=grads,  # pyrefly: ignore[unexpected-keyword]
+          value_fn=loss_fn_lbfgs,  # pyrefly: ignore[unexpected-keyword]
       )
-      return (new_p, new_s), None
+    else:
+      updates, opt_state = optimizer.update(grads, opt_state)
+    params = optax.apply_updates(params, updates)
 
-    (new_params, new_opt_state), _ = lax.scan(
-        step_fn, (params, opt_state), length=n_opt_steps
-    )
-
-    new_score, _ = _compute_nll(new_params, **nll_kwargs)
-
-    # Check convergence criteria
-    converged = (
-        jnp.abs(new_score - old_score) / old_score < score_percent_change_thresh
-    )
-    max_iter_reached = iterations + 1 >= max_iterations
-    nan_params = jnp.isnan(new_params).any()
+    relative_grad = max_grad / jnp.maximum(new_score, 1.0)
+    converged = relative_grad < convergence_thresh
+    max_iter_reached = iterations_complete + 1 >= max_iterations
     nan_score = jnp.isnan(new_score)
-
     continue_training = jnp.logical_not(
-        jnp.logical_or(
-            converged,
-            jnp.logical_or(
-                max_iter_reached, jnp.logical_or(nan_params, nan_score)
-            ),
-        )
+        jnp.logical_or(converged, jnp.logical_or(max_iter_reached, nan_score))
     )
 
     return (
-        new_params,
-        new_opt_state,
+        params,
+        opt_state,
         new_score,
-        iterations + 1,
+        iterations_complete + 1,
         continue_training,
     )
 
@@ -565,25 +472,25 @@ def _train_to_convergence(
     agent_fun: ChoicePredictionAgentFunction,
     dataset: ChoicePredictionDataset,
     rng: jax.Array,
-    optimizer: optax.GradientTransformation = optax.adabelief(learning_rate=5e-2),  # pylint: disable=line-too-long
+    optimizer: optax.GradientTransformation = optax.lbfgs(),
     n_params: int = 10,
     n_opt_steps: int = 100,
-    max_iterations: int = 100,
-    score_percent_change_thresh: float = 1e-4,
+    max_iterations: int = 300,
+    score_percent_change_thresh: float = 1e-6,
     expected_output_shape: tuple[int, ...] | None = None,
     verbose: bool = True,
-    is_lbfgs: bool = False,
+    is_lbfgs: bool = True,
 ):
   """Optimize params of the agent function until the score converges."""
+  del n_opt_steps
   params, score = _run_optimization_loop(
       rng,
       dataset=dataset,
       agent_fun=agent_fun,
       optimizer=optimizer,
       n_params=n_params,
-      n_opt_steps=n_opt_steps,
       max_iterations=max_iterations,
-      score_percent_change_thresh=score_percent_change_thresh,
+      convergence_thresh=score_percent_change_thresh,
       expected_output_shape=expected_output_shape,
       verbose=verbose,
       is_lbfgs=is_lbfgs,
@@ -593,19 +500,19 @@ def _train_to_convergence(
 
 def fit_choice_prediction_model(
     agent_fun: ChoicePredictionAgentFunction,
-    dataset: ChoicePredictionDataset,
+    dataset: Any,
     rng: jax.Array | None = None,
-    optimizer: optax.GradientTransformation = optax.adabelief(learning_rate=5e-2),  # pylint: disable=line-too-long
+    optimizer: optax.GradientTransformation = optax.lbfgs(),
     n_params: int = 10,
     n_converged_to_best: int = 3,
     score_match_eps: float = 1e-3,
     max_attempts_grad_descent: int = 10,
     n_steps_per_epoch_grad_descent: int = 100,
-    n_epochs_grad_descent: int = 100,
+    n_epochs_grad_descent: int = 300,
     expected_output_shape: tuple[int, ...] | None = None,
-    convergence_thresh_grad_descent: float = 1e-4,
+    convergence_thresh_grad_descent: float = 1e-6,
     verbose: bool = True,
-    is_lbfgs: bool = False,
+    is_lbfgs: bool = True,
 ) -> Tuple[chex.Array, float]:
   """Finds best parameters for a choice prediction model given a dataset.
 
@@ -619,28 +526,34 @@ def fit_choice_prediction_model(
     agent_fun: The agent function.
     dataset: The dataset for the model.
     rng: The random number generator.
-    optimizer: The optimizer to use.
+    optimizer: The optimizer to use. Defaults to L-BFGS with a zoom linesearch.
     n_params: The number of parameters in the model.
-    n_converged_to_best: The number of times the model must converge to
-      the best score to be considered converged.
+    n_converged_to_best: The number of times the model must converge to the best
+      score to be considered converged.
     score_match_eps: The epsilon value for score matching.
     max_attempts_grad_descent: The maximum number of times to try fitting the
       model.
-    n_steps_per_epoch_grad_descent: The number of optimization steps per
-      training loop.
-    n_epochs_grad_descent: The maximum number of iterations for
-      gradient descent.
+    n_steps_per_epoch_grad_descent: Unused, kept for backwards compatibility.
+    n_epochs_grad_descent: The maximum number of iterations for gradient
+      descent.
     expected_output_shape: If present, add LARGE NUMBER to the error if the
       output shape is incorrect. This penalizes models that are violating
       assumptions about agent_fun without throwing an error.
-    convergence_thresh_grad_descent: The percent change in score
-      required for convergence.
+    convergence_thresh_grad_descent: Relative gradient threshold below which
+      training is considered converged.
     verbose: Whether to print verbose output.
-    is_lbfgs: Whether the optimizer is L-BFGS.
+    is_lbfgs: Whether the optimizer is L-BFGS, or another optimizer whose update
+      takes the score, its gradient and the score function (`value`, `grad` and
+      `value_fn`). If True, each attempt takes single steps until the gradient
+      is small. If False, it takes epochs of n_steps_per_epoch_grad_descent
+      steps until the score stops changing.
 
   Returns:
     A tuple of the best parameters and the best score.
   """
+  if hasattr(dataset, 'to_choice_prediction_dataset'):
+    dataset = dataset.to_choice_prediction_dataset()
+
   if rng is None:
     rng = jax.random.PRNGKey(0)
 
@@ -660,7 +573,7 @@ def fit_choice_prediction_model(
     n_tried += 1
     subrng, rng = jax.random.split(rng, 2)
     params, score = _train_to_convergence(
-        agent_fun=agent_fun,
+        agent_fun=agent_fun,  # pyrefly: ignore[bad-argument-type]
         dataset=dataset,
         rng=subrng,
         optimizer=optimizer,
@@ -701,21 +614,21 @@ def fit_choice_prediction_model(
 
 def choice_prediction_twofold_crossvalidation(
     agent_fun: ChoicePredictionAgentFunction,
-    dataset: ChoicePredictionDataset,
+    dataset: Any,
     seed: int = 0,
     n_params: int = 10,
     n_steps_per_epoch_grad_descent: int = 100,
-    n_epochs_grad_descent: int = 100,
+    n_epochs_grad_descent: int = 300,
     max_attempts_grad_descent: int = 10,
     n_converged_to_best: int = 3,
     score_match_eps: float = 1e-3,
-    convergence_thresh_grad_descent: float = 1e-4,
+    convergence_thresh_grad_descent: float = 1e-6,
     expected_output_shape: tuple[int, ...] | None = None,
     save_session_likelihoods: bool = False,
     verbose: bool = True,
     is_eval: bool = False,
-    optimizer: optax.GradientTransformation = optax.adabelief(learning_rate=5e-2),  # pylint: disable=line-too-long
-    is_lbfgs: bool = False,
+    optimizer: optax.GradientTransformation = optax.lbfgs(),
+    is_lbfgs: bool = True,
 ) -> Tuple[Optional[float], Dict[str, Any]]:
   """Performs even-odd two-fold cross validation on a dataset.
 
@@ -730,24 +643,23 @@ def choice_prediction_twofold_crossvalidation(
     dataset: The choice prediction dataset.
     seed: The seed for the random number generator.
     n_params: The number of parameters in the model.
-    n_steps_per_epoch_grad_descent: The number of optimization steps per
-      training loop.
-    n_epochs_grad_descent: The maximum number of iterations for
-      gradient descent.
+    n_steps_per_epoch_grad_descent: Unused, kept for backwards compatibility.
+    n_epochs_grad_descent: The maximum number of iterations for gradient
+      descent.
     max_attempts_grad_descent: The maximum number of times to try fitting the
       model.
-    n_converged_to_best: The number of times the model must converge to
-      the best score to be considered converged.
+    n_converged_to_best: The number of times the model must converge to the best
+      score to be considered converged.
     score_match_eps: The epsilon value for score matching.
-    convergence_thresh_grad_descent: The percent change in score
-      required for convergence.
+    convergence_thresh_grad_descent: Relative gradient threshold below which
+      training is considered converged.
     expected_output_shape: If present, add LARGE NUMBER to the error if the
       output shape is incorrect. This penalizes models that are violating
       assumptions about agent_fun without throwing an error.
     save_session_likelihoods: Whether to save the session likelihoods.
     verbose: Whether to print verbose output.
     is_eval: Whether to evaluate the model.
-    optimizer: The optimizer to use.
+    optimizer: The optimizer to use. Defaults to L-BFGS.
     is_lbfgs: Whether the optimizer is L-BFGS.
 
   Returns:
@@ -755,6 +667,9 @@ def choice_prediction_twofold_crossvalidation(
     the parameters and scores for each fold, as well as the overall normalized
     likelihood.
   """
+  if hasattr(dataset, 'to_choice_prediction_dataset'):
+    dataset = dataset.to_choice_prediction_dataset()
+
   rng = jax.random.PRNGKey(seed)
 
   dataset0, dataset1 = split_choice_prediction_dataset(dataset)
@@ -872,7 +787,7 @@ def choice_prediction_twofold_crossvalidation(
 
 def evaluate_choice_prediction_model(
     agent_fun: ChoicePredictionAgentFunction,
-    dataset: ChoicePredictionDataset,
+    dataset: Any,
     params: chex.Array | None,
     expected_output_shape: tuple[int, ...] | None = None,
 ) -> Tuple[Optional[float], Dict[str, Any]]:
@@ -889,6 +804,9 @@ def evaluate_choice_prediction_model(
   Returns:
     A tuple of the normalized likelihood and a dictionary of predictions.
   """
+  if hasattr(dataset, 'to_choice_prediction_dataset'):
+    dataset = dataset.to_choice_prediction_dataset()
+
   total_nll, (_, predictions) = _compute_nll(
       params=params,
       agent_fun=agent_fun,

@@ -12,4 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Required for docker image."""
+"""Library subpackage for datadiver."""
+
+from datadiver.library import choice_prediction_dataset
+from datadiver.library import code_metrics
+from datadiver.library import dataset_utils
+from datadiver.library import diagnostics
+from datadiver.library import jax_model_fitting
+from datadiver.library import synthetic_data
+from datadiver.library import types
+
+__all__ = [
+    "choice_prediction_dataset",
+    "code_metrics",
+    "dataset_utils",
+    "diagnostics",
+    "jax_model_fitting",
+    "synthetic_data",
+    "types",
+]
