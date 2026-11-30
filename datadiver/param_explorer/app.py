@@ -14,10 +14,13 @@
 
 """Notebook-facing interactive session glue for the parameter explorer.
 
-Supports loading a `NeuroDataset` JSON, a standalone `.py` model file, and an
-optional precomputed fits JSON file.
+Supports loading a `NeuroDataset` JSON, a standalone `.py` model file (which
+users can edit and reload live inside the widget to explore custom models), and
+an optional precomputed fits JSON file.
 """
 
+from collections.abc import Callable
+import html
 import pathlib
 from typing import Any
 
@@ -43,6 +46,11 @@ class ExplorerSession:
     fits_df: DataFrame of precomputed fitted parameter summaries.
   """
 
+  _program_dd: widgets.Dropdown | None = None
+  _model_file_input: widgets.Text | None = None
+  _refresh_view: Callable[[str | None], None] | None = None
+  _suspend_program_events: bool = False
+
   def __init__(
       self,
       dataset: types.NeuroDataset,
@@ -60,6 +68,9 @@ class ExplorerSession:
     self.fits_df = fits_df if fits_df is not None else pd.DataFrame()
 
     self._program_dd: widgets.Dropdown | None = None
+    self._model_file_input: widgets.Text | None = None
+    self._refresh_view: Callable[[str | None], None] | None = None
+    self._suspend_program_events = False
 
   @classmethod
   def from_files(
@@ -108,8 +119,57 @@ class ExplorerSession:
     )
     print('  Run the cells below to explore programs.')
 
+  def reload_model_file(
+      self,
+      new_py_path: str | pathlib.Path | None = None,
+      fits_json_path: str | pathlib.Path | None = None,
+  ) -> None:
+    """Reloads the active `.py` model file (or switches to `new_py_path`).
+
+    When switching to a different model file whose name contains `_models_`
+    and no `fits_json_path` is given, also loads the matching `_fits_` JSON
+    next to it if one exists (e.g. `<dataset>_models_baseline.py` ->
+    `<dataset>_fits_baseline.json`). Otherwise the current fits are kept. If
+    the explorer is shown, its program list and pane are refreshed.
+
+    Args:
+      new_py_path: Model file to switch to. Defaults to the active file.
+      fits_json_path: Fits JSON to load for the model file.
+
+    Raises:
+      ValueError: If no model file is configured.
+      FileNotFoundError: If the model file or `fits_json_path` does not exist.
+    """
+    target_path = (
+        str(new_py_path) if new_py_path is not None else self.model_py_path
+    )
+    if target_path is None:
+      raise ValueError('No model_py_path configured on ExplorerSession.')
+    if fits_json_path is not None and not pathlib.Path(fits_json_path).exists():
+      raise FileNotFoundError(f'Fits JSON not found: {fits_json_path}')
+    path_changed = target_path != self.model_py_path
+    new_module = loading.load_model_module_from_file(target_path)
+    model_path = pathlib.Path(target_path)
+    new_fits_df = self.fits_df
+    if fits_json_path is not None:
+      new_fits_df = loading.load_fits_json(fits_json_path)
+    elif path_changed and '_models_' in model_path.name:
+      inferred_fits = model_path.with_name(
+          model_path.name.replace('_models_', '_fits_')
+      ).with_suffix('.json')
+      if inferred_fits.exists():
+        new_fits_df = loading.load_fits_json(inferred_fits)
+
+    self.model_module = new_module
+    self.model_py_path = target_path
+    self.fits_df = new_fits_df
+    if self._model_file_input is not None:
+      self._model_file_input.value = target_path
+
+    self._refresh_program_dropdown()
+
   def show_explorer(self) -> widgets.Widget:
-    """Displays the program selector and explorer UI."""
+    """Displays the model-file selector, program selector, and explorer UI."""
     program_dd = widgets.Dropdown(
         options=self._program_options(),
         value=self._default_program(),
@@ -119,6 +179,22 @@ class ExplorerSession:
     )
     self._program_dd = program_dd
 
+    model_file_input = widgets.Text(
+        value=self.model_py_path or '',
+        description='Model File (.py):',
+        layout=widgets.Layout(width='480px'),
+        style={'description_width': '115px'},
+    )
+    self._model_file_input = model_file_input
+
+    reload_btn = widgets.Button(
+        description='🔄 Reload Model File',
+        button_style='primary',
+        tooltip='Reload the .py model file (including any custom models added)',
+        layout=widgets.Layout(width='170px'),
+    )
+    status_label = widgets.HTML('')
+
     dataset_heading = widgets.HTML(
         '<div style="font-size:20px; font-weight:bold; margin-right:16px;">'
         f'Dataset: <code style="font-size:20px;">{self.dataset_label}</code>'
@@ -126,23 +202,74 @@ class ExplorerSession:
     )
     plot_out = widgets.Output()
 
-    def on_program_changed(change):
-      if change.get('name') != 'value':
-        return
+    def refresh_explorer(program_name: str | None) -> None:
       with plot_out:
         plot_out.clear_output(wait=True)
-        self._render_explorer(program_dd.value)
+        self._render_explorer(program_name)
 
+    self._refresh_view = refresh_explorer
+
+    def on_program_changed(change):
+      if change.get('name') != 'value' or self._suspend_program_events:
+        return
+      refresh_explorer(program_dd.value)
+
+    def on_reload_clicked(_):
+      target_path = model_file_input.value.strip() or None
+      try:
+        self.reload_model_file(target_path)
+        active_name = pathlib.Path(self.model_py_path or '').name
+        status_label.value = (
+            '<span style="color: #006837; margin-left: 8px;">'
+            f'Loaded {len(self.model_module.programs)} model(s) from '
+            f'<code>{html.escape(active_name)}</code>.'
+            '</span>'
+        )
+      except Exception as e:  # pylint: disable=broad-except
+        status_label.value = (
+            '<span style="color: #a50026; margin-left: 8px;">'
+            f'Reload failed: {html.escape(str(e))}</span>'
+        )
+
+    reload_btn.on_click(on_reload_clicked)
     program_dd.observe(on_program_changed, names='value')
 
-    top_ui = widgets.VBox([
+    header_rows: list[widgets.Widget] = []
+    if getattr(self, 'model_py_path', None):
+      header_rows.append(
+          widgets.HBox([model_file_input, reload_btn, status_label])
+      )
+    header_rows.extend([
         widgets.HBox([dataset_heading, program_dd]),
         plot_out,
     ])
+    top_ui = widgets.VBox(header_rows)
     display.display(top_ui)
     with plot_out:
       self._render_explorer(program_dd.value)
     return top_ui
+
+  def _refresh_program_dropdown(self) -> None:
+    """Rebuilds the program dropdown and re-renders the explorer pane once.
+
+    Keeps the current selection when it is still available. Does nothing until
+    `show_explorer` has been called.
+    """
+    if self._program_dd is None or self._refresh_view is None:
+      return
+    prev_val = self._program_dd.value
+    new_options = self._program_options()
+    valid_values = [val for _, val in new_options]
+    new_val = prev_val if prev_val in valid_values else self._default_program()
+    # Assigning `options` resets the selection, so the change observer is
+    # silenced here and the pane is rendered once below.
+    self._suspend_program_events = True
+    try:
+      self._program_dd.options = new_options
+      self._program_dd.value = new_val
+    finally:
+      self._suspend_program_events = False
+    self._refresh_view(new_val)
 
   def _program_options(self) -> list[tuple[str, str]]:
     """Builds `(display_label, program_name)` dropdown options."""

@@ -43,7 +43,7 @@ class ParamExplorerAppTest(absltest.TestCase):
     self.assertAlmostEqual(explorer.round_down_one_sig_fig(-0.37), -0.4)
     self.assertAlmostEqual(explorer.round_up_one_sig_fig(-0.37), -0.3)
 
-  def test_explorer_session_from_files(self):
+  def test_explorer_session_from_files_and_live_reload(self):
     tmp_dir = pathlib.Path(self.create_tempdir().full_path)
     rng = np.random.RandomState(42)
     sig = (
@@ -128,6 +128,51 @@ class ParamExplorerAppTest(absltest.TestCase):
     self.assertIn('baseline', session._fitted_programs())
     ui = session.show_explorer()
     self.assertIsNotNone(ui)
+
+    # Append a custom model to the .py file and reload it live.
+    updated_code = model_py.read_text(encoding='utf-8') + textwrap.dedent("""
+        def my_custom_agent(params, agent_state, choice=None, reward=None):
+          decay = jax.nn.sigmoid(params[0])
+          bias = params[1]
+          if agent_state is None:
+            return jnp.zeros(2), jnp.zeros(2)
+          next_s = agent_state * decay
+          next_s = next_s.at[choice].add(reward)
+          return jnp.array([0.0, bias]) + next_s, next_s
+    """)
+    model_py.write_text(updated_code, encoding='utf-8')
+    session.reload_model_file()
+    prog_names = [name for _, name in session.model_module.programs]
+    self.assertIn('my_custom_agent', prog_names)
+    self.assertNotIn('my_custom_agent', session._fitted_programs())
+    self.assertIsNotNone(session._program_dd)
+    session._program_dd.value = 'my_custom_agent'
+    self.assertEqual(session._program_dd.value, 'my_custom_agent')
+
+    # Without `_models_` in its name, a new model file keeps the current fits
+    # even if a JSON with the same stem exists next to it.
+    other_py = tmp_dir / 'other.py'
+    other_py.write_text(updated_code, encoding='utf-8')
+    loading.save_fits_json(
+        tmp_dir / 'other.json',
+        fits_df.assign(program_name='other', ref_id='other'),
+    )
+    session.reload_model_file(other_py)
+    self.assertIn('baseline', session._fitted_programs())
+    self.assertNotIn('other', session._fitted_programs())
+    self.assertIsNotNone(session._model_file_input)
+    self.assertEqual(session._model_file_input.value, str(other_py))
+
+    # A failed fits load leaves session state unchanged.
+    bad_fits = tmp_dir / 'bad_fits.json'
+    bad_fits.write_text('{not valid json', encoding='utf-8')
+    with self.assertRaises(ValueError):
+      session.reload_model_file(model_py, fits_json_path=bad_fits)
+    self.assertEqual(session.model_py_path, str(other_py))
+
+    # An explicit fits path must exist.
+    with self.assertRaises(FileNotFoundError):
+      session.reload_model_file(fits_json_path=tmp_dir / 'missing.json')
 
 
 if __name__ == '__main__':
