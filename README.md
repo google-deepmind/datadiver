@@ -1,14 +1,28 @@
 # DataDIVER
 
-DataDIVER is a collection of Python utilities designed to support the discovery
-of interpretable scientific models. The package is organized into two primary
-modules:
+DataDIVER is a collection of Python utilities designed to support the discovery,
+fitting, simulation, and diagnostic evaluation of interpretable scientific
+behavioral models:
 
 1.  **Code Complexity Analysis (`code_metrics.py`)**: Metrics and scores to
     evaluate code complexity (e.g. for searching or evolving code models).
 2.  **JAX-based Model Fitting (`jax_model_fitting.py`)**: Utilities for fitting
     and evaluating choice prediction models using JAX, optimized for speed with
     JIT compilation.
+3.  **Dataset Containers & Utilities (`types.py`, `dataset_utils.py`)**:
+    Hierarchical session/subject containers (`NeuroSession`, `NeuroDataset`,
+    `ArgSpec`), NaN-safe JSON serialization (`load_dataset_json`,
+    `save_dataset_json`), and multi-subject fitting (`fit_dataset_subjects`).
+4.  **Closed-Loop Synthetic Simulation (`synthetic_data.py`)**: Closed-loop
+    task environments (`PayoutMatrixObservationEnvironment`,
+    `TwoStepEnvironment`, `environment_from_dataset`) and synthetic rollout
+    generation (`simulate_dataset`, `generate_synthetic_dataset`).
+5.  **Behavioral Diagnostics (`diagnostics.py`)**: Session trajectory plots
+    (`plot_session`), bout-length distributions (`plot_bout_lengths`), and
+    lagged trial-history regressions (`plot_trial_history_regression`).
+6.  **Interactive Parameter Explorer (`param_explorer/`)**: Notebook widget for
+    exploring models loaded from standalone `.py` files on real and handcrafted
+    probe sessions, with live parameter sliders and model-file hot-reloading.
 
 [![Unittests](https://github.com/google-deepmind/datadiver/actions/workflows/pytest_and_autopublish.yml/badge.svg)](https://github.com/google-deepmind/datadiver/actions/workflows/pytest_and_autopublish.yml)
 [![PyPI version](https://badge.fury.io/py/datadiver.svg)](https://badge.fury.io/py/datadiver)
@@ -100,6 +114,51 @@ behavioral choice datasets.
     Performs even-odd two-fold cross-validation. Fits the model on one half of
     the dataset and evaluates it on the other half, returning the
     cross-validated normalized likelihood.
+
+---
+
+## Datasets, Simulation & Diagnostics
+
+*   **`load_dataset_json(path)` / `save_dataset_json(dataset, path)`**
+    Loads or saves a `NeuroDataset` with per-subject session indexing and model
+    input signature metadata.
+*   **`fit_dataset_subjects(dataset, agent_fun, n_params=10, ...)`**
+    Fits `agent_fun` across subjects in `dataset`.
+*   **`simulate_dataset(dataset, agent_fun, agent_params, ...)`**
+    Simulates closed-loop synthetic behavioral data matching `dataset`'s task
+    structure and session payout schedules.
+*   **`plot_session(dataset, ...)` / `plot_bout_lengths(dataset, ...)` /
+    `plot_trial_history_regression(dataset, ...)`**
+    Plots single-session trajectories, bout-length CDFs, and task-appropriate
+    lagged trial-history regressions.
+
+---
+
+## Interactive Parameter Explorer (`param_explorer`)
+
+Launch the interactive widget in Jupyter or Colab from a standardized dataset
+JSON, a standalone `.py` file defining your JAX model(s), and an optional
+precomputed fits JSON:
+
+```python
+import datadiver
+from datadiver.library import dataset_utils
+
+# 1. Load a standardized dataset JSON and fit a JAX model per subject
+dataset = dataset_utils.load_dataset_json("path/to/dataset.json")
+fit_results = dataset_utils.fit_dataset_subjects(dataset, my_agent_fn, n_params=4)
+
+# 2. Launch the interactive Parameter Explorer on a standalone .py model file
+session = datadiver.build_param_explorer_from_files(
+    dataset_json_path="path/to/dataset.json",
+    model_py_path="path/to/models.py",
+    fits_json_path="path/to/fits.json",  # optional
+)
+session.show_explorer()
+```
+
+Edit `models.py` and click **Reload** (or call `session.reload_model_file()`)
+to inspect updated models without rebuilding the session.
 
 ---
 

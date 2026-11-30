@@ -23,9 +23,19 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-27
+
+* Added dataset JSON I/O (`load_dataset_json`, `save_dataset_json`),
+  multi-subject fitting (`fit_dataset_subjects`), closed-loop synthetic
+  simulation (`synthetic_data`), and behavioral diagnostics (`diagnostics`).
+* Added interactive `param_explorer` notebook widget with standalone `.py`
+  model loading and hot-reloading (`build_param_explorer_from_files`,
+  `ExplorerSession`).
+
 ## [0.1.0] - 2022-01-01
 
 * Initial release
 
-[Unreleased]: https://github.com/google-deepmind/datadiver/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/google-deepmind/datadiver/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/google-deepmind/datadiver/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/google-deepmind/datadiver/releases/tag/v0.1.0
