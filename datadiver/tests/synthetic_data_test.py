@@ -17,6 +17,7 @@ from absl.testing import parameterized
 from datadiver.library import neuro_dataset
 from datadiver.library import synthetic_data
 from datadiver.library import types
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -351,6 +352,47 @@ class SyntheticDataTest(parameterized.TestCase):
     env = synthetic_data.environment_from_dataset(real_ds, rng_seed=0)
     self.assertEqual(env._payout_matrix.shape, (1, 4, 2))
     self.assertTrue(np.all(env._payout_matrix[0, 3, :] == -1))
+
+  def test_vectorized_rollout_handles_two_trials_and_tracks_reward(self):
+    # Arm 1 always pays 1, arm 0 always pays 0; with high inverse temperature
+    # and forced trial 0 = arm 1, the agent should choose arm 1 on trials 1..5.
+    n_sessions, n_trials = 4, 6
+    payouts = np.zeros((n_sessions, n_trials, 2), dtype=int)
+    payouts[:, :, 1] = 1
+    instructed = np.full((n_sessions, n_trials), np.nan)
+    instructed[:, 0] = 1.0
+    padding = np.zeros((n_sessions, n_trials), dtype=bool)
+    padding[0, 4:] = True
+
+    env = synthetic_data.PayoutMatrixObservationEnvironment(
+        payouts=payouts, instructed=instructed, padding=padding
+    )
+    ds = synthetic_data.generate_synthetic_dataset(
+        agent_fun=_two_armed_agent,
+        agent_params=jnp.array([0.8, 20.0]),
+        environment=env,
+        n_trials=n_trials,
+        n_sessions=n_sessions,
+        rng_key=jax.random.PRNGKey(0),
+    )
+    self.assertTrue(np.all(ds.dictionary['choice'][1:, :] == 1))
+    self.assertTrue(np.all(ds.dictionary['choice'][0, :4] == 1))
+    self.assertTrue(np.all(ds.dictionary['choice'][0, 4:] == -1))
+
+    # Also verify the n_trials == 2 boundary takes the vectorized path cleanly.
+    env2 = synthetic_data.PayoutMatrixObservationEnvironment(
+        payouts=payouts[:, :2, :], instructed=instructed[:, :2]
+    )
+    ds2 = synthetic_data.generate_synthetic_dataset(
+        agent_fun=_two_armed_agent,
+        agent_params=jnp.array([0.8, 20.0]),
+        environment=env2,
+        n_trials=2,
+        n_sessions=n_sessions,
+        rng_key=jax.random.PRNGKey(0),
+    )
+    self.assertEqual(ds2.dictionary['choice'].shape, (n_sessions, 2))
+    self.assertTrue(np.all(ds2.dictionary['choice'] == 1))
 
 
 if __name__ == '__main__':

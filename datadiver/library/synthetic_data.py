@@ -14,10 +14,9 @@
 
 """Closed-loop synthetic environments and rollout generation for datadiver."""
 
-import collections
 from collections.abc import Callable, Mapping, Sequence
 import copy
-import functools
+import dataclasses
 from typing import Any, TypeVar
 
 import chex
@@ -112,6 +111,21 @@ class _EnvironmentPayoutMatrix:
     return self._payout_matrix[
         self._current_session, self._current_trial, :
     ].copy()
+
+
+@dataclasses.dataclass(frozen=True)
+class RolloutEnvArrays:
+  """Dense per-session arrays exported by `PayoutMatrixObservationEnvironment`."""
+
+  payouts: np.ndarray  # (n_sessions, n_trials, n_arms)
+  instructed_choice: np.ndarray  # (n_sessions, n_trials) int32, -1 if free
+  padding: np.ndarray  # (n_sessions, n_trials) bool
+  use_baiting: bool
+  baiting: np.ndarray  # (n_sessions, n_trials) bool
+  bait_draws: np.ndarray  # (n_sessions, n_trials, n_arms) float32
+  obs_for_agent: dict[str, np.ndarray]  # aligned to the trial agent consumes
+  obs_raw: dict[str, np.ndarray]  # original trial alignment for output dataset
+  congruent: np.ndarray | None = None  # (n_sessions, n_trials) bool for twostep
 
 
 class PayoutMatrixObservationEnvironment(_EnvironmentPayoutMatrix):
@@ -336,6 +350,73 @@ class PayoutMatrixObservationEnvironment(_EnvironmentPayoutMatrix):
 
     return choice, reward, instructed
 
+  def export_rollout_arrays(
+      self, n_sessions: int, n_trials: int
+  ) -> RolloutEnvArrays:
+    """Exports dense arrays for vectorized closed-loop rollouts."""
+    sess_idx = np.arange(n_sessions) % self._n_sessions
+    payouts = np.asarray(self._payout_matrix[sess_idx, :n_trials, :])
+
+    if self._instructed_matrix is not None:
+      raw_inst = np.asarray(
+          self._instructed_matrix[sess_idx, :n_trials], dtype=float
+      )
+      instructed_choice = np.where(np.isnan(raw_inst), -1, raw_inst).astype(
+          np.int32
+      )
+    else:
+      instructed_choice = np.full((n_sessions, n_trials), -1, dtype=np.int32)
+
+    if self._padding is not None:
+      raw_pad = np.asarray(self._padding[sess_idx, :n_trials], dtype=bool)
+      # Match `if env.is_padding(s, t): break` by marking all trailing trials
+      # after the first padded trial as padded.
+      padding = np.maximum.accumulate(raw_pad, axis=1)
+    else:
+      padding = np.zeros((n_sessions, n_trials), dtype=bool)
+
+    if self._baiting is not None and self._reward_probs is not None:
+      use_baiting = True
+      baiting = np.asarray(self._baiting[sess_idx, :n_trials], dtype=bool)
+      probs = np.clip(
+          np.nan_to_num(
+              np.asarray(
+                  self._reward_probs[sess_idx, :n_trials, :], dtype=float
+              ),
+              nan=0.0,
+          ),
+          0.0,
+          1.0,
+      )
+      bait_draws = self._rng.binomial(1, probs).astype(np.float32)
+    else:
+      use_baiting = False
+      baiting = np.zeros((n_sessions, n_trials), dtype=bool)
+      bait_draws = np.zeros(
+          (n_sessions, n_trials, self.n_arms), dtype=np.float32
+      )
+
+    obs_for_agent: dict[str, np.ndarray] = {}
+    obs_raw: dict[str, np.ndarray] = {}
+    for k, arr_full in self._observation.items():
+      arr = np.asarray(arr_full[sess_idx, :n_trials]).copy()
+      obs_raw[k] = arr
+      if self._observation_should_shift.get(k, False):
+        obs_for_agent[k] = arr
+      else:
+        obs_for_agent[k] = np.concatenate([arr[:, :1], arr[:, :-1]], axis=1)
+
+    return RolloutEnvArrays(
+        payouts=payouts,
+        instructed_choice=instructed_choice,
+        padding=padding,
+        use_baiting=use_baiting,
+        baiting=baiting,
+        bait_draws=bait_draws,
+        obs_for_agent=obs_for_agent,
+        obs_raw=obs_raw,
+    )
+
 
 class TwoStepEnvironment(PayoutMatrixObservationEnvironment):
   """Environment for the two-step decision task with common/rare transitions."""
@@ -399,6 +480,20 @@ class TwoStepEnvironment(PayoutMatrixObservationEnvironment):
     reward = self._payout_matrix[self._current_session, trial, outcome].item()
     return choice, reward, instructed
 
+  def export_rollout_arrays(
+      self, n_sessions: int, n_trials: int
+  ) -> RolloutEnvArrays:
+    """Exports dense arrays including two-step transition congruency."""
+    base = super().export_rollout_arrays(n_sessions, n_trials)
+    sess_idx = np.arange(n_sessions) % self._n_sessions
+    congruent = np.asarray(self._congruent[sess_idx, :n_trials], dtype=bool)
+    obs_for_agent = {
+        k: v for k, v in base.obs_for_agent.items() if k != 'outcome'
+    }
+    return dataclasses.replace(
+        base, obs_for_agent=obs_for_agent, congruent=congruent
+    )
+
 
 def convert_features_to_scalars(
     feature_names: Sequence[str], all_features: Mapping[str, np.ndarray]
@@ -414,24 +509,6 @@ def convert_features_to_scalars(
     scalar_names.extend([f'{k}_{i}' for i in range(feat.shape[-1])])
   merged = np.concatenate(all_scalars, axis=-1)
   return merged, scalar_names
-
-
-def _stack_and_pad_to_n_trials(
-    key: str, arrays: Sequence[Any], n_trials: int
-) -> np.ndarray:
-  """Stacks per-session arrays and pads along axis 1 to `n_trials`."""
-  pad_value = neuro_dataset.PADDING_VALUES.get(key, -1)
-  non_empty = [
-      np.asarray(arr) if len(arr) > 0 else np.empty((0,)) for arr in arrays
-  ]
-  concatenated = dataset_utils.pad_and_concatenate(
-      [np.expand_dims(arr, axis=0) for arr in non_empty],
-      axis=0,
-      pad_value=pad_value,
-  )[:, :n_trials]
-  pad_width = [(0, 0)] * concatenated.ndim
-  pad_width[1] = (0, int(n_trials - concatenated.shape[1]))
-  return np.pad(concatenated, pad_width, constant_values=pad_value)
 
 
 def _merge_scalars(
@@ -460,19 +537,6 @@ def _merge_scalars(
       all_scalar_names.append(name)
       all_scalar_arrays.append(scalars_to_add[..., idx])
   return np.stack(all_scalar_arrays, axis=-1), all_scalar_names
-
-
-def _flatten_array_tree(array_tree: Any) -> np.ndarray:
-  """Flattens an arbitrary JAX/NumPy array tree into a 1D numpy array."""
-  leaves = jax.tree_util.tree_leaves(array_tree)
-  if not leaves:
-    return np.empty((0,))
-  return np.concatenate([np.asarray(x).ravel() for x in leaves])
-
-
-def _copy_array_tree(array_tree: Any) -> Any:
-  """Returns a copy of an array tree with numpy arrays."""
-  return jax.tree_util.tree_map(lambda x: np.asarray(x).copy(), array_tree)
 
 
 def environment_from_dataset(
@@ -636,28 +700,333 @@ def environment_from_dataset(
   )
 
 
-@functools.partial(jax.jit, static_argnames=('agent_fun', 'n_arms'))
-def _step_agent(
+def _rollout_payout_matrix_env_vectorized(
     agent_fun: Callable[..., tuple[chex.Array, Any]],
-    n_arms: int,
-    params: chex.ArrayTree,
-    choice: Any,
-    reward: Any,
-    agent_state: Any,
-    key: chex.PRNGKey,
-    obs: Mapping[str, Any],
-) -> tuple[chex.Array, Any, chex.Array]:
-  """Steps `agent_fun` for a single trial under JIT compilation."""
-  choice_logits, next_state = agent_fun(
-      params=params,
-      choice=choice,
-      reward=reward,
-      agent_state=agent_state,
-      **obs,
+    agent_params: chex.ArrayTree | None,
+    env: PayoutMatrixObservationEnvironment,
+    n_sessions: int,
+    n_trials: int,
+    rng_key: chex.PRNGKey,
+    init_agent_state: Any,
+    reward_attr_name: str | None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    dict[str, np.ndarray],
+]:
+  """Vectorized `jax.vmap` + `jax.lax.scan` rollout for payout-matrix envs.
+
+  Executes all sessions in parallel under a single JIT-compiled XLA call.
+  Trial 0 uses a uniform random choice, and trial 1 runs outside `lax.scan` so
+  `init_agent_state=None` is initialized to a concrete PyTree before scanning
+  trials `2..n_trials - 1`.
+
+  Args:
+    agent_fun: Choice prediction model callable.
+    agent_params: Parameter vector or PyTree for `agent_fun`.
+    env: `PayoutMatrixObservationEnvironment` (or `TwoStepEnvironment`).
+    n_sessions: Number of sessions to simulate.
+    n_trials: Number of trials per session.
+    rng_key: JAX PRNGKey for stochastic action sampling.
+    init_agent_state: Initial agent state at trial 0 (or `None`).
+    reward_attr_name: Optional environment attribute name (e.g. `'payout'`).
+
+  Returns:
+    Tuple `(choices, rewards, instructed, padding, stacked_features)` with
+    leading shape `(n_sessions, n_trials)`.
+
+  Raises:
+    NoMoreTrialsInSessionError: If `n_trials` exceeds `env.n_trials`.
+    ValueError: If `n_sessions <= 0`, `n_trials <= 0`, or `reward_attr_name` is
+      not `None` or `'payout'`.
+  """
+  if n_sessions <= 0 or n_trials <= 0:
+    raise ValueError(
+        f'n_sessions and n_trials must be positive; got n_sessions={n_sessions}'
+        f', n_trials={n_trials}.'
+    )
+  if reward_attr_name not in (None, 'payout'):
+    raise ValueError(
+        f"reward_attr_name must be None or 'payout'; got {reward_attr_name!r}."
+    )
+  if n_trials > env.n_trials:
+    raise NoMoreTrialsInSessionError(
+        f'Requested n_trials={n_trials} exceeds env.n_trials={env.n_trials}.'
+    )
+  n_arms = env.n_arms
+  env_arrays = env.export_rollout_arrays(n_sessions, n_trials)
+  payouts_np = env_arrays.payouts
+  reward_is_float = np.issubdtype(payouts_np.dtype, np.floating)
+  jax_reward_dtype = jnp.float32 if reward_is_float else jnp.int32
+  payouts = jnp.asarray(payouts_np, dtype=jax_reward_dtype)
+  inst_choice = jnp.asarray(env_arrays.instructed_choice)
+  pad_np = env_arrays.padding
+  padding = jnp.asarray(pad_np)
+  use_baiting = env_arrays.use_baiting
+  baiting = jnp.asarray(env_arrays.baiting)
+  bait_draws = jnp.asarray(env_arrays.bait_draws, dtype=jax_reward_dtype)
+  use_twostep = env_arrays.congruent is not None
+  congruent = (
+      jnp.asarray(env_arrays.congruent, dtype=bool)
+      if env_arrays.congruent is not None
+      else jnp.ones((n_sessions, n_trials), dtype=bool)
   )
-  choice_probs = jax.nn.softmax(choice_logits)
-  sampled_choice = jax.random.choice(key, jnp.arange(n_arms), p=choice_probs)
-  return sampled_choice, next_state, choice_probs
+  obs_names = list(env_arrays.obs_raw.keys())
+  obs_for_agent: dict[str, jax.Array] = {
+      k: jnp.asarray(v) for k, v in env_arrays.obs_for_agent.items()
+  }
+
+  def _flatten_state_jax(state: Any) -> jax.Array:
+    leaves = jax.tree_util.tree_leaves(state)
+    if not leaves:
+      return jnp.full((1,), jnp.nan, dtype=jnp.float32)
+    return jnp.concatenate(
+        [jnp.asarray(leaf, dtype=jnp.float32).reshape(-1) for leaf in leaves]
+    )
+
+  def _apply_env_step(
+      attempted: jax.Array,
+      payout_t: jax.Array,
+      inst_t: jax.Array,
+      pad_t: jax.Array,
+      bait_t: jax.Array,
+      baited: jax.Array,
+      next_bait_draw: jax.Array,
+      congruent_t: jax.Array,
+  ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    eff_payout = jnp.where(bait_t, baited, payout_t)
+    is_inst = inst_t >= 0
+    actual_choice = jnp.where(is_inst, inst_t, attempted)
+    outcome = jnp.where(congruent_t, actual_choice, 1 - actual_choice)
+    reward_idx = jnp.where(use_twostep, outcome, actual_choice)
+    reward = eff_payout[reward_idx]
+
+    # Update baited rewards: clear chosen arm, then accumulate next trial draws.
+    chosen_mask = jax.nn.one_hot(actual_choice, n_arms, dtype=jax_reward_dtype)
+    cleared = baited * (jnp.asarray(1, dtype=jax_reward_dtype) - chosen_mask)
+    next_baited = jnp.where(
+        bait_t & (~pad_t), jnp.maximum(cleared, next_bait_draw), baited
+    )
+
+    out_choice = jnp.where(pad_t, jnp.int32(-1), actual_choice)
+    out_reward = jnp.where(
+        pad_t, jnp.asarray(-1, dtype=jax_reward_dtype), reward
+    )
+    out_inst = jnp.where(pad_t, False, is_inst)
+    out_outcome = jnp.where(pad_t, jnp.int32(-1), outcome)
+    return (
+        out_choice,
+        out_reward,
+        out_inst,
+        eff_payout,
+        next_baited,
+        out_outcome,
+    )
+
+  def _rollout_session(
+      sess_key: chex.PRNGKey,
+      sess_payouts: jax.Array,
+      sess_inst: jax.Array,
+      sess_pad: jax.Array,
+      sess_bait: jax.Array,
+      sess_bait_draws: jax.Array,
+      sess_congruent: jax.Array,
+      sess_obs: Mapping[str, jax.Array],
+  ):
+    trial_keys = jax.random.split(sess_key, n_trials)
+    baited0 = jnp.where(
+        use_baiting,
+        sess_bait_draws[0],
+        jnp.zeros((n_arms,), dtype=jax_reward_dtype),
+    )
+
+    # Trial 0: uniform random choice, agent_fun not called.
+    prob0 = jnp.full((n_arms,), 1.0 / n_arms, dtype=jnp.float32)
+    att0 = jax.random.randint(trial_keys[0], (), 0, n_arms, dtype=jnp.int32)
+    next_draw_1 = sess_bait_draws[1] if n_trials > 1 else sess_bait_draws[0]
+    c0, r0, i0, eff0, baited1, o0 = _apply_env_step(
+        att0,
+        sess_payouts[0],
+        sess_inst[0],
+        sess_pad[0],
+        sess_bait[0],
+        baited0,
+        next_draw_1,
+        sess_congruent[0],
+    )
+    if n_trials == 1:
+      flat_s0 = (
+          _flatten_state_jax(init_agent_state)
+          if init_agent_state is not None
+          else jnp.full((1,), jnp.nan, dtype=jnp.float32)
+      )
+      return (
+          c0[None],
+          r0[None],
+          i0[None],
+          prob0[None],
+          flat_s0[None],
+          eff0[None],
+          o0[None],
+      )
+
+    # Trial 1: run outside scan to initialize agent_state when None.
+    obs1 = {k: v[1] for k, v in sess_obs.items()}
+    if use_twostep:
+      obs1['outcome'] = o0
+    logits1, state1 = agent_fun(
+        params=agent_params,
+        choice=c0,
+        reward=r0,
+        agent_state=init_agent_state,
+        **obs1,
+    )
+    prob1 = jax.nn.softmax(logits1).astype(jnp.float32)
+    att1 = jax.random.categorical(trial_keys[1], logits1).astype(jnp.int32)
+    next_draw_2 = sess_bait_draws[2] if n_trials > 2 else sess_bait_draws[1]
+    c1, r1, i1, eff1, baited2, o1 = _apply_env_step(
+        att1,
+        sess_payouts[1],
+        sess_inst[1],
+        sess_pad[1],
+        sess_bait[1],
+        baited1,
+        next_draw_2,
+        sess_congruent[1],
+    )
+    flat_state1 = _flatten_state_jax(state1)
+    if init_agent_state is None:
+      flat_state0 = jnp.full_like(flat_state1, jnp.nan)
+    else:
+      flat_state0 = _flatten_state_jax(init_agent_state)
+
+    if n_trials == 2:
+      return (
+          jnp.stack([c0, c1]),
+          jnp.stack([r0, r1]),
+          jnp.stack([i0, i1]),
+          jnp.stack([prob0, prob1]),
+          jnp.stack([flat_state0, flat_state1]),
+          jnp.stack([eff0, eff1]),
+          jnp.stack([o0, o1]),
+      )
+
+    # Trials 2..n_trials - 1 via lax.scan.
+    def _scan_body(carry, step_in):
+      prev_state, prev_c, prev_r, prev_o, cur_baited = carry
+      t_key, p_t, inst_t, pad_t, bait_t, next_draw, cong_t, obs_t = step_in
+      call_obs = dict(obs_t)
+      if use_twostep:
+        call_obs['outcome'] = prev_o
+      logits_t, new_state = agent_fun(
+          params=agent_params,
+          choice=prev_c,
+          reward=prev_r,
+          agent_state=prev_state,
+          **call_obs,
+      )
+      prob_t = jax.nn.softmax(logits_t).astype(jnp.float32)
+      att_t = jax.random.categorical(t_key, logits_t).astype(jnp.int32)
+      c_t, r_t, i_t, eff_t, next_baited, o_t = _apply_env_step(
+          att_t, p_t, inst_t, pad_t, bait_t, cur_baited, next_draw, cong_t
+      )
+      # Freeze state on padded trials so padding never corrupts carry.
+      kept_state = jax.tree_util.tree_map(
+          lambda old, new: jnp.where(pad_t, old, new), prev_state, new_state
+      )
+      kept_c = jnp.where(pad_t, prev_c, c_t)
+      kept_r = jnp.where(pad_t, prev_r, r_t)
+      kept_o = jnp.where(pad_t, prev_o, o_t)
+      flat_s = _flatten_state_jax(kept_state)
+      return (kept_state, kept_c, kept_r, kept_o, next_baited), (
+          c_t,
+          r_t,
+          i_t,
+          prob_t,
+          flat_s,
+          eff_t,
+          o_t,
+      )
+
+    next_draws_rest = jnp.concatenate(
+        [sess_bait_draws[3:], sess_bait_draws[-1:]], axis=0
+    )
+    obs_rest = {k: v[2:] for k, v in sess_obs.items()}
+    _, (c_rest, r_rest, i_rest, prob_rest, state_rest, eff_rest, o_rest) = (
+        jax.lax.scan(
+            _scan_body,
+            (state1, c1, r1, o1, baited2),
+            (
+                trial_keys[2:],
+                sess_payouts[2:],
+                sess_inst[2:],
+                sess_pad[2:],
+                sess_bait[2:],
+                next_draws_rest,
+                sess_congruent[2:],
+                obs_rest,
+            ),
+        )
+    )
+    return (
+        jnp.concatenate([jnp.stack([c0, c1]), c_rest], axis=0),
+        jnp.concatenate([jnp.stack([r0, r1]), r_rest], axis=0),
+        jnp.concatenate([jnp.stack([i0, i1]), i_rest], axis=0),
+        jnp.concatenate([jnp.stack([prob0, prob1]), prob_rest], axis=0),
+        jnp.concatenate(
+            [jnp.stack([flat_state0, flat_state1]), state_rest], axis=0
+        ),
+        jnp.concatenate([jnp.stack([eff0, eff1]), eff_rest], axis=0),
+        jnp.concatenate([jnp.stack([o0, o1]), o_rest], axis=0),
+    )
+
+  session_keys = jax.random.split(rng_key, n_sessions)
+  vmapped = jax.jit(jax.vmap(_rollout_session))
+  c_arr, r_arr, i_arr, prob_arr, state_arr, eff_arr, o_arr = vmapped(
+      session_keys,
+      payouts,
+      inst_choice,
+      padding,
+      baiting,
+      bait_draws,
+      congruent,
+      obs_for_agent,
+  )
+
+  all_choices = np.asarray(c_arr, dtype=int)
+  reward_dtype = float if reward_is_float else int
+  all_rewards = np.asarray(r_arr, dtype=reward_dtype)
+  all_instructed = np.asarray(i_arr, dtype=bool)
+  all_padding = pad_np.copy()
+
+  choice_prob_np = np.array(prob_arr, dtype=np.float32, copy=True)
+  agent_state_np = np.array(state_arr, dtype=np.float32, copy=True)
+  choice_prob_np[all_padding] = neuro_dataset.PADDING_VALUES.get(
+      'choice_prob', np.nan
+  )
+  agent_state_np[all_padding] = neuro_dataset.PADDING_VALUES.get(
+      'agent_state', np.nan
+  )
+
+  stacked_features: dict[str, np.ndarray] = {
+      'choice_prob': choice_prob_np,
+      'agent_state': agent_state_np,
+  }
+  if reward_attr_name == 'payout':
+    payout_out = np.array(eff_arr, dtype=payouts_np.dtype, copy=True)
+    payout_out[all_padding] = neuro_dataset.PADDING_VALUES.get('payout', -1)
+    stacked_features['payout'] = payout_out
+  for k in obs_names:
+    if use_twostep and k == 'outcome':
+      obs_out = np.asarray(o_arr, dtype=int)
+    else:
+      obs_out = env_arrays.obs_raw[k].copy()
+      obs_out[all_padding] = neuro_dataset.PADDING_VALUES.get(k, -1)
+    stacked_features[k] = obs_out
+
+  return all_choices, all_rewards, all_instructed, all_padding, stacked_features
 
 
 def generate_synthetic_dataset(
@@ -725,129 +1094,32 @@ def generate_synthetic_dataset(
       )
     scalars_to_add = np.asarray(scalars_to_add)[:n_sessions, :n_trials, :]
 
-  all_choices = np.full(
-      (n_sessions, n_trials),
-      neuro_dataset.PADDING_VALUES['choice'],
-      dtype=int,
-  )
-  all_rewards = np.full(
-      (n_sessions, n_trials),
-      neuro_dataset.PADDING_VALUES['reward'],
-      dtype=float,
-  )
-  all_padding = np.full(
-      (n_sessions, n_trials),
-      neuro_dataset.PADDING_VALUES['padding'],
-      dtype=bool,
-  )
-  all_instructed = np.full(
-      (n_sessions, n_trials),
-      neuro_dataset.PADDING_VALUES['instructed'],
-      dtype=bool,
-  )
-
-  feature_keys = ['choice_prob', 'agent_state']
+  scalar_feature_names = ['choice_prob', 'agent_state']
   if reward_attr_name is not None:
-    feature_keys.append(reward_attr_name)
-  scalar_feature_names = list(feature_keys)
-  for obs_name in env.observation_names:
-    feature_keys.append(obs_name)
+    scalar_feature_names.append(reward_attr_name)
 
-  all_features: dict[str, list[list[Any]]] = collections.OrderedDict(
-      (k, []) for k in feature_keys
+  (
+      all_choices,
+      all_rewards,
+      all_instructed,
+      all_padding,
+      stacked_features,
+  ) = _rollout_payout_matrix_env_vectorized(
+      agent_fun=resolved_agent_fun,
+      agent_params=agent_params,
+      env=env,
+      n_sessions=n_sessions,
+      n_trials=n_trials,
+      rng_key=rng_key,
+      init_agent_state=init_agent_state,
+      reward_attr_name=reward_attr_name,
   )
-  agent_state_shape: tuple[int, ...] = (1,)
-  reward_type: type[int] | type[float] = int
-  reward_type_is_set = False
 
-  for session in range(n_sessions):
-    env.new_session()
-    for k in all_features:
-      all_features[k].append([])
-
-    choice, reward = None, None
-    agent_state = init_agent_state
-    obs = env.current_observation()
-    for k, v in obs.items():
-      all_features[k][session].append(v)
-
-    for trial in range(n_trials):
-      if env.is_padding(session, trial):
-        break
-
-      if reward_attr_name is not None:
-        all_features[reward_attr_name][session].append(
-            np.asarray(getattr(env, reward_attr_name)).copy()
-        )
-
-      rng_key, subkey = jax.random.split(rng_key)
-      if trial == 0:
-        choice_prob = np.ones(n_arms, dtype=np.float32) / n_arms
-        attempted_choice = int(jax.random.choice(subkey, np.arange(n_arms)))
-        agent_state = init_agent_state
-        flat_state = (
-            _flatten_array_tree(agent_state)
-            if agent_state is not None
-            else None
-        )
-      else:
-        attempted_choice_arr, agent_state, choice_prob_arr = _step_agent(
-            resolved_agent_fun,
-            n_arms,
-            agent_params,
-            choice,
-            reward,
-            agent_state,
-            subkey,
-            obs,
-        )
-        attempted_choice = int(attempted_choice_arr)
-        choice_prob = np.asarray(choice_prob_arr).copy()
-        agent_state = _copy_array_tree(agent_state)
-        flat_state = (
-            _flatten_array_tree(agent_state)
-            if agent_state is not None
-            else None
-        )
-        if flat_state is not None:
-          agent_state_shape = flat_state.shape
-
-      all_features['choice_prob'][session].append(choice_prob)
-      all_features['agent_state'][session].append(flat_state)
-
-      choice, reward, instructed = env.step(attempted_choice)
-      if isinstance(env, PayoutMatrixObservationEnvironment):
-        obs = PayoutMatrixObservationEnvironment.current_observation(env)
-      else:
-        obs = env.current_observation()
-      if not reward_type_is_set:
-        reward_type = float if isinstance(reward, float) else int
-        reward_type_is_set = True
-
-      all_choices[session, trial] = choice
-      all_rewards[session, trial] = reward
-      all_instructed[session, trial] = instructed == 1
-      all_padding[session, trial] = False
-
-      for k, v in obs.items():
-        all_features[k][session].append(v)
-
-  for session_states in all_features['agent_state']:
-    for j, state_val in enumerate(session_states):
-      if state_val is None:
-        session_states[j] = np.full(
-            agent_state_shape, np.nan, dtype=np.float32
-        )
-
-  stacked_features = {
-      key: _stack_and_pad_to_n_trials(key, values, n_trials)
-      for key, values in all_features.items()
-  }
   all_ignores = np.logical_or(all_padding, all_instructed)
 
   dataset_dict: dict[str, Any] = {
       'choice': np.asarray(all_choices, dtype=int),
-      'reward': np.asarray(all_rewards, dtype=reward_type),
+      'reward': all_rewards,
       'instructed': np.asarray(all_instructed, dtype=bool),
       'padding': np.asarray(all_padding, dtype=bool),
       'ignore': all_ignores,
@@ -869,11 +1141,9 @@ def generate_synthetic_dataset(
     dataset_dict['scalar_names'] = scalar_names
 
   if agent_signature is None:
-    if not reward_type_is_set and np.issubdtype(
-        np.asarray(getattr(env, '_payout_matrix', 0)).dtype, np.floating
-    ):
-      reward_type = float
-    reward_dtype = 'float' if reward_type is float else 'int'
+    reward_dtype = (
+        'float' if np.issubdtype(all_rewards.dtype, np.floating) else 'int'
+    )
     valid_rewards = dataset_dict['reward'][~all_padding]
     if reward_dtype == 'int':
       reward_n_values: int | None = (
