@@ -14,83 +14,18 @@
 
 """Unit tests for NeuroDataset and BehavioralChoiceDataset."""
 
-from collections.abc import Sequence
-from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
+from datadiver.library import dataset_utils
 from datadiver.library import neuro_dataset
 from datadiver.library import types
 import numpy as np
 
 
-# Temporary test-local helper; replaced by
-# dataset_utils.make_synthetic_neuro_dataset in the next dataset_utils
-# reorganization change.
-def _make_synthetic_choice_dataset(
-    n_sessions: int = 1,
-    n_trials: int = 100,
-    *,
-    n_choices: int = 2,
-    n_subjects: int | None = None,
-    reward_type: str = "binary",
-    extra_fields: Sequence[str] = (),
-    seed: int = 42,
-) -> neuro_dataset.BehavioralChoiceDataset:
-  rng = np.random.default_rng(seed)
-  choices = rng.integers(0, n_choices, size=(n_sessions, n_trials))
-  if reward_type == "continuous":
-    rewards = rng.uniform(0.0, 1.0, size=(n_sessions, n_trials))
-  else:
-    rewards = rng.integers(0, 2, size=(n_sessions, n_trials))
-
-  if n_subjects is not None and n_subjects > 0:
-    has_subject_index = True
-    subject_ids = np.repeat(
-        np.arange(n_subjects), int(np.ceil(n_sessions / n_subjects))
-    )[:n_sessions]
-  else:
-    has_subject_index = False
-    subject_ids = np.zeros(n_sessions, dtype=int)
-
-  dictionary: dict[str, Any] = {
-      "choice": np.array(choices, dtype=int),
-      "reward": np.array(rewards),
-      "ignore": np.zeros((n_sessions, n_trials), dtype=bool),
-      "padding": np.zeros((n_sessions, n_trials), dtype=bool),
-      "subject_id": subject_ids,
-  }
-  for field in extra_fields:
-    dictionary[field] = rng.integers(0, 2, size=(n_sessions, n_trials))
-
-  sig_list = [
-      neuro_dataset.ArgSpec(
-          name="choice", dtype="int", n_values=n_choices, should_shift=True
-      ),
-      neuro_dataset.ArgSpec(
-          name="reward",
-          dtype="float" if reward_type == "continuous" else "int",
-          n_values=None if reward_type == "continuous" else 2,
-          should_shift=True,
-      ),
-  ]
-  for field in extra_fields:
-    sig_list.append(
-        neuro_dataset.ArgSpec(
-            name=field, dtype="int", n_values=2, should_shift=True
-        )
-    )
-
-  return neuro_dataset.BehavioralChoiceDataset.from_dictionary(
-      dictionary=dictionary,
-      agent_signature=sig_list,
-      has_subject_index=has_subject_index,
-  )
-
-
 class NeuroDatasetTest(parameterized.TestCase):
 
-  def test_behavioral_choice_dataset_properties(self):
-    ds = _make_synthetic_choice_dataset(
+  def test_make_synthetic_neuro_dataset(self):
+    ds = dataset_utils.make_synthetic_neuro_dataset(
         n_sessions=4,
         n_trials=20,
         n_choices=3,
@@ -143,6 +78,10 @@ class NeuroDatasetTest(parameterized.TestCase):
     filtered = ds.filter_by_subjects([0, 2])
     self.assertEqual(filtered.n_sessions, 2)
     self.assertEqual(filtered.subject_ids, (0, 2))
+
+    merged = dataset_utils.merge_datasets([subj1, filtered])
+    self.assertEqual(merged.n_sessions, 3)
+    self.assertNotIsInstance(merged, neuro_dataset.BehavioralChoiceDataset)
 
     self.assertFalse(hasattr(ds, "n_arms"))
     self.assertFalse(hasattr(ds, "agent_signature"))
@@ -215,7 +154,7 @@ class NeuroDatasetTest(parameterized.TestCase):
     self.assertEqual(cp_ds.next_choice.shape, (2, 9))
 
   def test_get_subject_and_filter(self):
-    ds = _make_synthetic_choice_dataset(
+    ds = dataset_utils.make_synthetic_neuro_dataset(
         n_sessions=6,
         n_trials=10,
         n_subjects=3,
@@ -236,7 +175,7 @@ class NeuroDatasetTest(parameterized.TestCase):
       ds.get_subject(99)
 
   def test_to_choice_prediction_dataset(self):
-    ds = _make_synthetic_choice_dataset(
+    ds = dataset_utils.make_synthetic_neuro_dataset(
         n_sessions=2, n_trials=15, n_choices=2, seed=42
     )
     cp_ds = ds.to_choice_prediction_dataset()
@@ -244,6 +183,47 @@ class NeuroDatasetTest(parameterized.TestCase):
     self.assertEqual(cp_ds.next_ignore.shape, (2, 14))
     self.assertEqual(cp_ds.inputs["choice"].shape, (2, 14))
     self.assertEqual(cp_ds.inputs["reward"].shape, (2, 14))
+
+  def test_merge_and_zipper_merge(self):
+    ds0 = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=2, n_trials=10, seed=1
+    )
+    ds1 = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=2, n_trials=10, seed=2
+    )
+
+    merged = dataset_utils.merge_datasets([ds0, ds1])
+    self.assertEqual(merged.n_sessions, 4)
+    self.assertEqual(merged.n_trials, 10)
+
+    zipped = dataset_utils.zipper_merge_datasets(ds0, ds1)
+    self.assertEqual(zipped.n_sessions, 4)
+    self.assertEqual(zipped.n_trials, 10)
+
+  def test_json_round_trip(self):
+    ds = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=2,
+        n_trials=10,
+        n_subjects=2,
+        extra_fields=["outcome"],
+        seed=42,
+    )
+    tmp_path = self.create_tempdir().full_path + "/test_dataset.json"
+    dataset_utils.save_dataset_json(ds, tmp_path)
+    loaded = dataset_utils.load_dataset_json(tmp_path)
+
+    self.assertEqual(loaded.n_sessions, 2)
+    self.assertEqual(loaded.n_trials, 10)
+    self.assertEqual(loaded.subject_ids, (0, 1))
+    np.testing.assert_array_equal(
+        loaded.dictionary["choice"], ds.dictionary["choice"]
+    )
+    np.testing.assert_array_equal(
+        loaded.dictionary["reward"], ds.dictionary["reward"]
+    )
+    np.testing.assert_array_equal(
+        loaded.dictionary["outcome"], ds.dictionary["outcome"]
+    )
 
   def test_core_types_reexports(self):
     self.assertIs(

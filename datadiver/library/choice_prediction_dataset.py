@@ -137,7 +137,22 @@ def _insert_dummy_trial_at_start(
 def ignore_matrix(
     dictionary: Mapping[str, Any], choice_field: str = "choice"
 ) -> np.ndarray:
-  """Computes trial-level boolean ignore mask `(n_sessions, n_trials)`."""
+  """Computes trial-level boolean ignore mask `(n_sessions, n_trials)`.
+
+  Marks a trial as ignored if it has a negative choice (`choices < 0`) or is
+  flagged in the union of any present `'ignore'`, `'padding'`, and
+  `'instructed'` (`>= 1`) masks.
+
+  Args:
+    dictionary: Session array mapping containing at least `choice_field`.
+    choice_field: Key for the discrete choice array in `dictionary`.
+
+  Returns:
+    Boolean NumPy array of shape `(n_sessions, n_trials)`.
+
+  Raises:
+    ValueError: If the resulting mask shape does not match `choice_field`.
+  """
   choices = np.asarray(dictionary[choice_field])
   n_sessions, n_trials = choices.shape
   ignore_mask = choices < 0
