@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 import math
 from typing import Any
 
+from datadiver.library import neuro_dataset
 from datadiver.library import types
 from datadiver.param_explorer import plotting
 from datadiver.param_explorer import probes
@@ -101,13 +102,16 @@ def precompute_explorer_axis_limits(
 
   per_state_mins = None
   per_state_maxs = None
+  arg_specs = (
+      getattr(spec, 'agent_signature', None) or types.DEFAULT_AGENT_SIGNATURE
+  )
 
   for p_vec in test_param_vectors:
     for sess_data in rollout_sessions:
       try:
         states, _ = unroll.compute_model_states(
             model_fun,
-            spec.agent_signature,
+            arg_specs,
             p_vec,
             sess_data,
             paddings=sess_data.get('padding', None),
@@ -256,7 +260,7 @@ def _build_param_sliders(
 
 def sample_real_session_from_dataset(
     program_name: str,
-    dataset: types.NeuroDataset,
+    dataset: neuro_dataset.NeuroDataset,
     n_subjects: int,
     rng: np.random.Generator,
     *,
@@ -319,11 +323,13 @@ def sample_real_session_from_dataset(
         f'Session {local_sess_i}'
     )
 
-  sig = (
-      agent_signature
-      if agent_signature is not None
-      else dataset.agent_signature
-  )
+  if agent_signature is not None:
+    sig = agent_signature
+  else:
+    sig = (
+        getattr(dataset, 'agent_signature', None)
+        or types.DEFAULT_AGENT_SIGNATURE
+    )
   paddings = (
       np.asarray(dictionary['padding'][global_sess_i])
       if 'padding' in dictionary
@@ -358,7 +364,7 @@ def create_interactive_probe_tool(
     spec: Any = None,
     prog_info: Mapping[str, Any] | None = None,
     probe_dict: Mapping[str, Mapping[str, Any]] | None = None,
-    dataset: types.NeuroDataset | None = None,
+    dataset: neuro_dataset.NeuroDataset | None = None,
     sample_real_session_fn: (
         Callable[[str, int, np.random.Generator], dict[str, Any] | None] | None
     ) = None,
@@ -431,7 +437,7 @@ def _build_probe_tool(
     spec: Any,
     prog_info: Mapping[str, Any] | None,
     probe_dict: Mapping[str, Mapping[str, Any]] | None,
-    dataset: types.NeuroDataset | None,
+    dataset: neuro_dataset.NeuroDataset | None,
     sample_real_session_fn: (
         Callable[[str, int, np.random.Generator], dict[str, Any] | None] | None
     ),

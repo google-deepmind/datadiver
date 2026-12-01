@@ -14,8 +14,8 @@
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from datadiver.library import dataset_utils
 from datadiver.library import diagnostics
+from datadiver.library import neuro_dataset
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -43,7 +43,7 @@ class DiagnosticsTest(parameterized.TestCase):
         'scalars': rng.uniform(0.2, 0.8, size=(n_sessions, n_trials, 2)),
         'scalar_names': ['reward_probs0', 'reward_probs1'],
     }
-    ds = dataset_utils.dataset_from_dictionary(
+    ds = neuro_dataset.BehavioralChoiceDataset.from_dictionary(
         data_dict, task_type='two_armed_bandit'
     )
 
@@ -62,6 +62,18 @@ class DiagnosticsTest(parameterized.TestCase):
     self.assertIn('reward', coefs)
     self.assertLen(coefs['choice'], 3)
     self.assertLen(coefs['reward'], 3)
+
+    raw_neuro_ds = neuro_dataset.NeuroDataset(
+        data_dict, task_type='two_armed_bandit'
+    )
+    self.assertIsNotNone(diagnostics.plot_session(raw_neuro_ds, sess_i=0))
+    _, ax_raw_bout = plt.subplots()
+    diagnostics.plot_bout_lengths(raw_neuro_ds, ax=ax_raw_bout)
+    _, ax_raw_reg = plt.subplots()
+    raw_coefs = diagnostics.plot_trial_history_regression(
+        raw_neuro_ds, n_trials_back=3, ax=ax_raw_reg
+    )
+    self.assertLen(raw_coefs['choice'], 3)
 
   def test_novelty_bandit_session_and_conditional_logit_regression(self):
     rng = np.random.RandomState(1)
@@ -154,6 +166,23 @@ class DiagnosticsTest(parameterized.TestCase):
     data_dict = {'choice': np.zeros((1, 5), dtype=int)}
     with self.assertRaisesRegex(ValueError, 'got None'):
       dispatcher(data_dict)
+
+  def test_single_to_multisubject_preserves_1d_subject_id(self):
+    subject0 = neuro_dataset.NeuroDataset({
+        'choice': np.array([[0, 1, 0], [1, 0, 1]], dtype=int),
+        'reward': np.array([[1, 0, 1], [0, 1, 0]], dtype=int),
+        'subject_id': np.array([0, 0], dtype=int),
+    })
+    subject1 = neuro_dataset.NeuroDataset({
+        'choice': np.array([[1, 1, 0, 0, 1]], dtype=int),
+        'reward': np.array([[0, 1, 1, 0, 1]], dtype=int),
+        'subject_id': np.array([1], dtype=int),
+    })
+    merged_dict = diagnostics.single_to_multisubject([subject0, subject1])
+    merged_choices = np.asarray(merged_dict['choice'])
+    self.assertEqual(merged_choices.shape, (3, 5))
+    np.testing.assert_array_equal(merged_dict['subject_id'], [0, 0, 1])
+    np.testing.assert_array_equal(merged_choices[:2, 3:], -1)
 
 
 if __name__ == '__main__':

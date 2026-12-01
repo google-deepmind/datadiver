@@ -14,7 +14,7 @@
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from datadiver.library import dataset_utils
+from datadiver.library import neuro_dataset
 from datadiver.library import synthetic_data
 from datadiver.library import types
 import jax.numpy as jnp
@@ -75,7 +75,7 @@ class SyntheticDataTest(parameterized.TestCase):
         types.ArgSpec('choice', 'int', 2, should_shift=True),
         types.ArgSpec('reward', 'int', 2, should_shift=True),
     )
-    real_ds = dataset_utils.dataset_from_dictionary(
+    real_ds = types.BehavioralChoiceDataset.from_dictionary(
         dictionary, agent_signature=sig, task_type='two_armed_bandit'
     )
     synth_ds = synthetic_data.simulate_dataset(
@@ -91,7 +91,8 @@ class SyntheticDataTest(parameterized.TestCase):
     # Trial 1 of session 0 was instructed to choose arm 1.
     self.assertEqual(synth_ds.dictionary['choice'][0, 1], 1)
     self.assertTrue(synth_ds.dictionary['instructed'][0, 1])
-    self.assertLen(synth_ds.sessions[0].trials, 3)
+    self.assertEqual(synth_ds.n_sessions, 2)
+    self.assertEqual(synth_ds.n_trials, 4)
 
   def test_simulate_novelty_bandit(self):
     sig = (
@@ -108,7 +109,7 @@ class SyntheticDataTest(parameterized.TestCase):
         'scalars': np.full((1, 4, 3), 0.4, dtype=np.float32),
         'scalar_names': ['reward_probs0', 'reward_probs1', 'reward_probs2'],
     }
-    real_ds = dataset_utils.dataset_from_dictionary(
+    real_ds = types.BehavioralChoiceDataset.from_dictionary(
         dictionary, agent_signature=sig, task_type='novelty_bandit'
     )
     synth_ds = synthetic_data.simulate_dataset(
@@ -138,7 +139,7 @@ class SyntheticDataTest(parameterized.TestCase):
         'scalars': np.full((1, 4, 2), 0.6, dtype=np.float32),
         'scalar_names': ['reward_probs0', 'reward_probs1'],
     }
-    real_ds = dataset_utils.dataset_from_dictionary(
+    real_ds = types.BehavioralChoiceDataset.from_dictionary(
         dictionary, agent_signature=sig, task_type='twostep'
     )
     synth_ds = synthetic_data.simulate_dataset(
@@ -154,6 +155,180 @@ class SyntheticDataTest(parameterized.TestCase):
     self.assertEqual(outcomes[0], choices[0])
     self.assertEqual(outcomes[1], 1 - choices[1])
     self.assertEqual(outcomes[2], choices[2])
+    self.assertEqual(outcomes[3], choices[3])
+
+    padded_dictionary = {
+        'choice': np.array([[0, 1, -1]], dtype=int),
+        'reward': np.array([[1, 0, -1]], dtype=int),
+        'outcome': np.array([[0, 0, -1]], dtype=int),
+        'congruent': np.array([[True, False, True]], dtype=bool),
+        'ignore': np.array([[False, False, True]], dtype=bool),
+        'padding': np.array([[False, False, True]], dtype=bool),
+    }
+    padded_real_ds = types.BehavioralChoiceDataset.from_dictionary(
+        padded_dictionary, agent_signature=sig, task_type='twostep'
+    )
+    padded_synth_ds = synthetic_data.simulate_dataset(
+        padded_real_ds, _twostep_agent, jnp.array([0.8]), seed=11
+    )
+    padded_choices = padded_synth_ds.dictionary['choice'][0]
+    padded_outcomes = padded_synth_ds.dictionary['outcome'][0]
+    self.assertEqual(padded_outcomes[0], padded_choices[0])
+    self.assertEqual(padded_outcomes[1], 1 - padded_choices[1])
+    self.assertEqual(padded_outcomes[2], -1)
+
+  def test_simulate_dataset_preserves_continuous_float_rewards(self):
+    float_ds = neuro_dataset.NeuroDataset(
+        dictionary={
+            'choice': np.array([[0, 1, 0]], dtype=int),
+            'reward': np.array([[0.25, 0.75, 0.5]], dtype=float),
+            'instructed': np.ones((1, 3), dtype=bool),
+        },
+        task_type='two_armed_bandit',
+    )
+    synth_ds = synthetic_data.simulate_dataset(
+        float_ds, _two_armed_agent, jnp.array([0.3, 2.0]), seed=3
+    )
+    self.assertTrue(
+        np.issubdtype(synth_ds.dictionary['reward'].dtype, np.floating)
+    )
+    np.testing.assert_allclose(
+        synth_ds.dictionary['reward'], np.array([[0.25, 0.75, 0.5]])
+    )
+
+  def test_environment_from_raw_neuro_dataset_infers_n_arms(self):
+    raw_dict = {
+        'choice': np.array([[0, 1, 0, 1], [1, 2, 0, 1]], dtype=int),
+        'reward': np.array([[1, 0, 1, 0], [0, 1, 1, 0]], dtype=int),
+    }
+    raw_ds = neuro_dataset.NeuroDataset(raw_dict)
+    self.assertFalse(hasattr(raw_ds, 'n_arms'))
+    env = synthetic_data.environment_from_dataset(raw_ds, rng_seed=42)
+    self.assertEqual(env.n_arms, 3)
+    self.assertEqual(env.n_sessions, 2)
+    self.assertEqual(env.n_trials, 4)
+
+  def test_environment_from_raw_neuro_dataset_infers_n_arms_clamps_to_at_least_two(
+      self,
+  ):
+    # When all choices are 0, n_arms must clamp to at least 2.
+    raw_dict = {
+        'choice': np.array([[0, 0, 0, 0]], dtype=int),
+        'reward': np.array([[1, 0, 1, 0]], dtype=int),
+    }
+    raw_ds = neuro_dataset.NeuroDataset(raw_dict)
+    env = synthetic_data.environment_from_dataset(raw_ds, rng_seed=42)
+    self.assertEqual(env.n_arms, 2)
+
+  def test_environment_from_dataset_empirical_reward_fallback(self):
+    ds_with_reward = neuro_dataset.NeuroDataset({
+        'choice': np.array([[0, 1]], dtype=int),
+        'reward': np.array([[1, 1]], dtype=int),
+    })
+    env_with_reward = synthetic_data.environment_from_dataset(
+        ds_with_reward, rng_seed=0
+    )
+    env_with_reward.new_session()
+    _, trial0_unchosen_reward, _ = env_with_reward.step(1)
+    self.assertEqual(trial0_unchosen_reward, 1)
+
+    ds_without_reward = neuro_dataset.NeuroDataset({
+        'choice': np.array([[0, 1]], dtype=int),
+    })
+    env_without_reward = synthetic_data.environment_from_dataset(
+        ds_without_reward, rng_seed=0
+    )
+    env_without_reward.new_session()
+    _, trial0_zero_reward, _ = env_without_reward.step(1)
+    self.assertEqual(trial0_zero_reward, 0)
+
+  def test_simulate_dataset_preserves_has_subject_index(self):
+    raw_ds = neuro_dataset.NeuroDataset(
+        dictionary={
+            'choice': np.array([[0, 1, 0], [1, 0, 1]], dtype=int),
+            'reward': np.array([[1, 0, 1], [0, 1, 0]], dtype=int),
+        },
+        has_subject_index=True,
+    )
+    synth_ds = synthetic_data.simulate_dataset(
+        raw_ds, _two_armed_agent, jnp.array([0.3, 2.0]), seed=5
+    )
+    self.assertTrue(synth_ds.has_subject_index)
+
+  def test_novelty_bandit_n_arms_and_signature_inference_from_raw_dataset(self):
+    raw_novelty = neuro_dataset.NeuroDataset(
+        dictionary={
+            'choice': np.array([[0, 0, 0, 0]], dtype=int),
+            'reward': np.array([[0.5, 0.0, 1.0, 0.25]], dtype=float),
+            'novel_option': np.array([[0, 1, -1, 2]], dtype=int),
+        },
+        task_type='novelty_bandit',
+    )
+    env = synthetic_data.environment_from_dataset(raw_novelty, rng_seed=0)
+    self.assertEqual(env.n_arms, 3)
+
+    padded_novelty = neuro_dataset.NeuroDataset(
+        dictionary={
+            'choice': np.array([[-1, -1]], dtype=int),
+            'reward': np.array([[-1.0, -1.0]], dtype=float),
+        },
+        task_type='novelty_bandit',
+    )
+    padded_env = synthetic_data.environment_from_dataset(
+        padded_novelty, rng_seed=0
+    )
+    self.assertEqual(padded_env.n_arms, 3)
+
+    # Simulate from plain NeuroDataset with float payouts and novel_option.
+    float_env = synthetic_data.PayoutMatrixObservationEnvironment(
+        payouts=np.full((1, 4, 3), 0.5, dtype=float),
+        observation={'novel_option': np.array([[0, 1, -1, 2]], dtype=int)},
+        observation_should_shift={'novel_option': True},
+    )
+    synth_novel = synthetic_data.generate_synthetic_dataset(
+        agent_fun=_novelty_agent,
+        agent_params=jnp.array([1.0]),
+        environment=float_env,
+        n_trials=4,
+        n_sessions=1,
+        rng_key=jnp.array([0, 7], dtype=jnp.uint32),
+        task_type='novelty_bandit',
+    )
+    self.assertEqual(synth_novel.n_arms, 3)
+    sig_by_name = {spec.name: spec for spec in synth_novel.agent_signature}
+    self.assertEqual(sig_by_name['choice'].n_values, 3)
+    self.assertEqual(sig_by_name['reward'].dtype, 'float')
+    self.assertFalse(sig_by_name['novel_option'].should_shift)
+    self.assertIn('novel_option', synth_novel.inputs)
+
+  def test_crossfold_validation_derives_twostep_signature_from_raw_datasets(
+      self,
+  ):
+    raw_twostep = neuro_dataset.NeuroDataset(
+        dictionary={
+            'choice': np.array([[0, 1, 0, 1]], dtype=int),
+            'reward': np.array([[1, 0, 1, 0]], dtype=int),
+            'outcome': np.array([[0, 0, 0, 1]], dtype=int),
+            'congruent': np.array([[True, False, True, True]], dtype=bool),
+        },
+        task_type='twostep',
+    )
+    crossfold_ds = synthetic_data.generate_crossfold_validation_dataset(
+        agentfun=_twostep_agent,
+        params_to_apply_to_dataset_1=jnp.array([0.5]),
+        params_to_apply_to_dataset_0=jnp.array([0.2]),
+        dataset0=raw_twostep,
+        dataset1=raw_twostep,
+        rng_key=jnp.array([0, 3], dtype=jnp.uint32),
+        environment_from_dataset_fn=lambda ds, seed: (
+            synthetic_data.environment_from_dataset(ds, rng_seed=seed)
+        ),
+    )
+    self.assertEqual(crossfold_ds.task_type, 'twostep')
+    sig_by_name = {spec.name: spec for spec in crossfold_ds.agent_signature}
+    self.assertIn('outcome', sig_by_name)
+    self.assertTrue(sig_by_name['outcome'].should_shift)
+    self.assertIn('outcome', crossfold_ds.inputs)
 
   def test_environment_from_dataset_handles_nan_padded_reward_probs(self):
     sig = (
@@ -170,7 +345,7 @@ class SyntheticDataTest(parameterized.TestCase):
         'scalars': reward_probs,
         'scalar_names': ['reward_probs0', 'reward_probs1'],
     }
-    real_ds = dataset_utils.dataset_from_dictionary(
+    real_ds = types.BehavioralChoiceDataset.from_dictionary(
         dictionary, agent_signature=sig, task_type='two_armed_bandit'
     )
     env = synthetic_data.environment_from_dataset(real_ds, rng_seed=0)

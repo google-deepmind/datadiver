@@ -19,8 +19,10 @@ import textwrap
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from datadiver.library import neuro_dataset
 from datadiver.library import types
 from datadiver.param_explorer import ablations
+from datadiver.param_explorer import explorer
 from datadiver.param_explorer import loading
 from datadiver.param_explorer import plotting
 from datadiver.param_explorer import probes
@@ -62,8 +64,7 @@ class ParamExplorerBackendTest(parameterized.TestCase):
   @parameterized.parameters(
       (
           'two_armed_bandit',
-          types.NeuroDataset(
-              sessions=[],
+          types.BehavioralChoiceDataset(
               dictionary={},
               agent_signature=(
                   types.ArgSpec('choice', n_values=2),
@@ -74,8 +75,7 @@ class ParamExplorerBackendTest(parameterized.TestCase):
       ),
       (
           'novelty_bandit',
-          types.NeuroDataset(
-              sessions=[],
+          types.BehavioralChoiceDataset(
               dictionary={},
               agent_signature=(
                   types.ArgSpec('choice', n_values=3),
@@ -87,8 +87,7 @@ class ParamExplorerBackendTest(parameterized.TestCase):
       ),
       (
           'twostep',
-          types.NeuroDataset(
-              sessions=[],
+          types.BehavioralChoiceDataset(
               dictionary={},
               agent_signature=(
                   types.ArgSpec('choice', n_values=2),
@@ -108,8 +107,7 @@ class ParamExplorerBackendTest(parameterized.TestCase):
       self.assertLen(first_probe[arg.name], 40)
 
   def test_unroll_compute_model_states(self):
-    spec = types.NeuroDataset(
-        sessions=[],
+    spec = types.BehavioralChoiceDataset(
         dictionary={},
         agent_signature=(
             types.ArgSpec('choice', n_values=2),
@@ -249,8 +247,7 @@ class ParamExplorerBackendTest(parameterized.TestCase):
     plt.close(fig)
 
   def test_plotting_pairwise_and_timeseries(self):
-    spec = types.NeuroDataset(
-        sessions=[],
+    spec = types.BehavioralChoiceDataset(
         dictionary={},
         agent_signature=(
             types.ArgSpec('choice', n_values=2),
@@ -277,6 +274,40 @@ class ParamExplorerBackendTest(parameterized.TestCase):
         params=params[0],
         session=session,
         prog_info=prog_info,
+        state_ylim=(0.0, 1.0),
+    )
+    self.assertIsNotNone(fig_ts)
+    plt.close(fig_ts)
+
+  def test_plain_neuro_dataset_spec_fallback_in_explorer_and_plotting(self):
+    plain_ds = neuro_dataset.NeuroDataset(
+        dictionary={
+            'choice': np.array([[0, 1, 0, 1]], dtype=int),
+            'reward': np.array([[1, 0, 1, 0]], dtype=int),
+        },
+        task_type='two_armed_bandit',
+    )
+    probes_labeled = explorer.label_probe_sessions(
+        'toy', probes.create_two_armed_bandit_probe_sessions(n_trials=20)
+    )
+    params = np.array([[0.0, 0.5], [-0.5, 1.0]])
+    _, per_state_limits = explorer.precompute_explorer_axis_limits(
+        model_fun=jax.jit(_toy_bandit_model),
+        spec=plain_ds,
+        params_avg=params,
+        prog_info=None,
+        sessions=probes_labeled,
+        program_name='toy',
+    )
+    self.assertLen(per_state_limits, 2)
+
+    first_session = next(iter(probes_labeled.values()))
+    fig_ts, _ = plotting.plot_synthetic_timeseries_for_spec(
+        model_fun=jax.jit(_toy_bandit_model),
+        spec=plain_ds,
+        params=params[0],
+        session=first_session,
+        prog_info=None,
         state_ylim=(0.0, 1.0),
     )
     self.assertIsNotNone(fig_ts)

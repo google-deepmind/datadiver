@@ -20,6 +20,7 @@ from typing import Any, Literal, get_args
 import warnings
 
 import chex
+from datadiver.library import neuro_dataset
 from datadiver.library import types
 import matplotlib.pyplot as plt
 import numpy as np
@@ -41,13 +42,11 @@ _MEDIUM_FONT = 18
 
 
 def _extract_dictionary(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
 ) -> Mapping[str, Any]:
   """Extracts the feature dictionary from a `NeuroDataset` or mapping."""
-  if isinstance(data_or_dict, types.NeuroDataset):
+  if isinstance(data_or_dict, neuro_dataset.NeuroDataset):
     return data_or_dict.dictionary
-  if hasattr(data_or_dict, 'dictionary'):
-    return getattr(data_or_dict, 'dictionary')
   if isinstance(data_or_dict, Mapping):
     return data_or_dict
   raise ValueError(f'Unsupported dataset type: {type(data_or_dict)}')
@@ -184,7 +183,7 @@ def _ignore_not_instructed(data_dict: Mapping[str, Any]) -> np.ndarray:
 
 
 def plot_2ab_sessdata(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     sess_i: int = 0,
     show_legend: bool = False,
     choice_names: Sequence[str] = ('Choose Right', 'Choose Left'),
@@ -334,7 +333,7 @@ def plot_2ab_sessdata(
 
 
 def plot_twostep_sessdata(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     sess_i: int = 0,
     smooth_scalars: bool = True,
     show_legend: bool = False,
@@ -484,7 +483,7 @@ def plot_twostep_sessdata(
 
 
 def plot_novelty_bandit_sessdata(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     sess_i: int = 0,
     show_legend: bool = False,
     ax: plt.Axes | None = None,
@@ -612,7 +611,7 @@ def plot_novelty_bandit_sessdata(
 
 
 def plot_session(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     sess_i: int = 0,
     *,
     task_type: types.TaskType | None = None,
@@ -707,7 +706,7 @@ def sum_bout_dists_over_choice(
 
 
 def plot_bout_lengths(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     ax: plt.Axes | None = None,
     dist_type: Literal['cumulative', 'density'] = 'cumulative',
     **kwargs: Any,
@@ -790,7 +789,7 @@ def _get_logistic_regressor_dataframe(
 
 
 def get_logistic_lagged_regression_coefs(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     n_trials_back: int = 10,
 ) -> dict[str, list[float]]:
   """Computes logistic lagged regression coefficients for 2-armed bandits.
@@ -828,7 +827,7 @@ def get_logistic_lagged_regression_coefs(
 
 
 def plot_logistic_trial_history_regression(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     n_trials_back: int = 5,
     ax: plt.Axes | None = None,
     label_prefix: str = '',
@@ -947,7 +946,7 @@ def _get_conditional_logit_regressor_dataframe(
 
 
 def get_conditional_logit_lagged_regression_coefs(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     n_trials_back: int = 5,
     n_choices: int = 3,
     use_novel_option: bool = True,
@@ -1010,7 +1009,7 @@ def get_conditional_logit_lagged_regression_coefs(
 
 
 def plot_conditional_logit_trial_history_regression(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     n_trials_back: int = 5,
     n_choices: int = 3,
     use_novel_option: bool = True,
@@ -1134,7 +1133,7 @@ def _get_twostep_regressor_dataframe(
 
 
 def get_twostep_lagged_regression_coefs(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     n_trials_back: int = 5,
 ) -> dict[str, list[float]]:
   """Computes two-step transition-by-outcome lagged regression coefficients.
@@ -1166,7 +1165,7 @@ def get_twostep_lagged_regression_coefs(
 
 
 def plot_twostep_trial_history_regression(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     n_trials_back: int = 5,
     ax: plt.Axes | None = None,
     label_prefix: str = '',
@@ -1211,7 +1210,7 @@ def plot_twostep_trial_history_regression(
 
 
 def plot_trial_history_regression(
-    data_or_dict: types.NeuroDataset | Mapping[str, Any],
+    data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     n_trials_back: int = 5,
     *,
     task_type: types.TaskType | None = None,
@@ -1292,6 +1291,9 @@ def single_to_multisubject(
       if k not in types.PADDING_VALUES:
         continue
       v_arr = np.asarray(v)
+      if v_arr.ndim == 1:
+        data_concat.setdefault(k, []).append(v_arr)
+        continue
       pad_value = types.PADDING_VALUES[k]
       padded_shape = (v_arr.shape[0], max_session_length) + v_arr.shape[2:]
       padded_v = pad_value * np.ones(padded_shape, dtype=v_arr.dtype)

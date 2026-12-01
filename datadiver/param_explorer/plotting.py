@@ -123,8 +123,9 @@ def plot_synthetic_timeseries_for_spec(
 
   Args:
     model_fun: Compiled model callable taking `(params, agent_state, ...)`.
-    spec: `NeuroDataset` or dataset spec declaring `agent_signature`, `n_arms`,
-      and optional `plot_sessdata` / `plot_kwargs` / `arm_labels`.
+    spec: `BehavioralChoiceDataset` or dataset spec declaring
+      `agent_signature`, `n_arms`, and optional `plot_sessdata` / `plot_kwargs`
+      / `arm_labels`.
     params: 1D array of raw model parameters.
     session: Session dict mapping each input name in `spec.agent_signature` to
       a 1D array of trial values.
@@ -145,11 +146,14 @@ def plot_synthetic_timeseries_for_spec(
   paddings = session.get('padding')
   if paddings is None:
     paddings = np.zeros(len(session['choice']), dtype=bool)
+  arg_specs = (
+      getattr(spec, 'agent_signature', None) or types.DEFAULT_AGENT_SIGNATURE
+  )
 
   try:
     states, logits = unroll.compute_model_states(
         model_fun,
-        spec.agent_signature,
+        arg_specs,
         params,
         session,
         paddings=paddings,
@@ -181,9 +185,6 @@ def plot_synthetic_timeseries_for_spec(
         state_names[i] = '_nolegend_'
     show_legend = any(visible_states[: states.shape[1]])
 
-  arg_specs = (
-      getattr(spec, 'agent_signature', None) or types.DEFAULT_AGENT_SIGNATURE
-  )
   n_arms = int(getattr(spec, 'n_arms', 2))
   sess_data_dict: dict[str, Any] = {
       arg_spec.name: np.asarray(session[arg_spec.name])[valid_mask][None, :]

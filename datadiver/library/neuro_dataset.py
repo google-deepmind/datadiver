@@ -25,8 +25,6 @@ import jax.numpy as jnp
 import numpy as np
 
 
-DataDict = dict[str, Any]
-
 TaskType = Literal["two_armed_bandit", "novelty_bandit", "twostep"]
 
 PADDING_VALUES: dict[str, Any] = {
@@ -113,28 +111,15 @@ class NeuroDataset:
   has_subject_index: bool = False
   task_type: TaskType | None = None
 
-  # Temporary positional compatibility hook; replaced by explicit __init__ when
-  # downstream NeuroDataset callers migrate in a follow-up change.
-  def __post_init__(self):
-    if isinstance(self.dictionary, list) and isinstance(
-        self.has_subject_index, Mapping
-    ):
-      # Positional backward compatibility: NeuroDataset(sessions, dictionary)
-      object.__setattr__(self, "sessions", self.dictionary)
-      object.__setattr__(self, "dictionary", dict(self.has_subject_index))
-      object.__setattr__(self, "has_subject_index", False)
-
   @classmethod
   def from_dictionary(
       cls,
       dictionary: Mapping[str, Any],
-      agent_signature: Sequence[ArgSpec] | None = None,
+      *,
       task_type: TaskType | None = None,
       has_subject_index: bool = False,
-      **kwargs: Any,
   ) -> Self:
     """Constructs a `NeuroDataset` from an array dictionary."""
-    del agent_signature, kwargs
     return cls(
         dictionary=dict(dictionary),
         has_subject_index=has_subject_index,
@@ -181,11 +166,7 @@ class NeuroDataset:
       return slice_fn(arr) if isinstance(arr, (np.ndarray, jax.Array)) else arr
 
     sliced_dict = jax.tree_util.tree_map(_slice, self.dictionary)
-    return type(self)(
-        dictionary=sliced_dict,
-        has_subject_index=self.has_subject_index,
-        task_type=self.task_type,
-    )
+    return dataclasses.replace(self, dictionary=sliced_dict)
 
   def get_subject(self, subject_id: int) -> Self:
     """Returns a new dataset restricted to the sessions of a single subject."""
@@ -239,11 +220,10 @@ class BehavioralChoiceDataset(NeuroDataset):
   agent_signature: tuple[ArgSpec, ...] = DEFAULT_AGENT_SIGNATURE
 
   def __post_init__(self):
-    super().__post_init__()
     object.__setattr__(self, "agent_signature", tuple(self.agent_signature))
     if "choice" not in self.dictionary:
       if not self.dictionary:
-        self.dictionary["choice"] = np.empty((0, 0), dtype=int)
+        self.dictionary = {"choice": np.empty((0, 0), dtype=int)}
       else:
         raise ValueError(
             "BehavioralChoiceDataset requires a 'choice' field in dictionary."
@@ -254,12 +234,11 @@ class BehavioralChoiceDataset(NeuroDataset):
       cls,
       dictionary: Mapping[str, Any],
       agent_signature: Sequence[ArgSpec] | None = None,
+      *,
       task_type: TaskType | None = None,
       has_subject_index: bool = False,
-      **kwargs: Any,
   ) -> Self:
     """Constructs a `BehavioralChoiceDataset` from an array dictionary."""
-    del kwargs
     sig = (
         tuple(agent_signature)
         if agent_signature is not None
@@ -272,31 +251,18 @@ class BehavioralChoiceDataset(NeuroDataset):
         task_type=task_type,
     )
 
-  def slice(self, slice_fn: Callable[[Any], Any]) -> Self:
-    """Applies a session slicing function across all arrays in dictionary."""
-
-    def _slice(arr: Any) -> Any:
-      return slice_fn(arr) if isinstance(arr, (np.ndarray, jax.Array)) else arr
-
-    sliced_dict = jax.tree_util.tree_map(_slice, self.dictionary)
-    return type(self)(
-        dictionary=sliced_dict,
-        agent_signature=self.agent_signature,
-        has_subject_index=self.has_subject_index,
-        task_type=self.task_type,
-    )
-
   @property
   def n_arms(self) -> int:
     """Returns the cardinality of discrete choices in the task."""
     for arg in self.agent_signature:
       if arg.name == "choice" and arg.n_values is not None:
         return int(arg.n_values)
+    min_arms = 3 if self.task_type == "novelty_bandit" else 2
     choices = np.asarray(self.dictionary["choice"])
     valid = choices[choices >= 0]
     if valid.size > 0:
-      return max(2, int(np.max(valid)) + 1)
-    return 3 if self.task_type == "novelty_bandit" else 2
+      return max(min_arms, int(np.max(valid)) + 1)
+    return min_arms
 
   def to_choice_prediction_dataset(
       self,
@@ -315,9 +281,7 @@ class BehavioralChoiceDataset(NeuroDataset):
       input_fields = [a.name for a in sig]
       input_fields_to_shift = [a.name for a in sig if not a.should_shift]
     else:
-      input_fields = ["choice"] + (
-          ["reward"] if "reward" in self.dictionary else []
-      )
+      input_fields = ["choice"]
       input_fields_to_shift = []
 
     inputs, targets = (
@@ -338,14 +302,7 @@ class BehavioralChoiceDataset(NeuroDataset):
   @property
   def inputs(self) -> dict[str, chex.Array]:
     """Trial-aligned input arrays for choice prediction."""
-    raw = getattr(self, "_inputs", None)
-    if raw is not None:
-      return raw
     return self.to_choice_prediction_dataset().inputs
-
-  @inputs.setter
-  def inputs(self, value: Any) -> None:
-    self._inputs = value
 
   @property
   def next_choice(self) -> chex.Array:
@@ -359,16 +316,9 @@ class BehavioralChoiceDataset(NeuroDataset):
 
   @property
   def targets(self) -> dict[str, chex.Array]:
-    """Target choice and ignore arrays for model fitting."""
-    raw = getattr(self, "_targets", None)
-    if raw is not None:
-      return raw
+    """Target `'next_choice'` and `'ignore'` arrays for model fitting."""
     cp_ds = self.to_choice_prediction_dataset()
     return {"next_choice": cp_ds.next_choice, "ignore": cp_ds.next_ignore}
-
-  @targets.setter
-  def targets(self, value: Any) -> None:
-    self._targets = value
 
 
 def to_task_type(value: object) -> TaskType:

@@ -17,12 +17,20 @@
 import dataclasses
 import json
 import pathlib
+from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 from datadiver.library import dataset_utils
+from datadiver.library import neuro_dataset
 from datadiver.library import types
 import jax.numpy as jnp
 import numpy as np
+
+
+@dataclasses.dataclass
+class _CustomNeuroDataset(neuro_dataset.NeuroDataset):
+  inputs: dict[str, Any] | None = None
+  targets: dict[str, Any] | None = None
 
 
 _FAST_FIT_KWARGS = dict(
@@ -484,79 +492,95 @@ class DatasetUtilsTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'at least 2D'):
       dataset_utils._insert_dummy_trial_at_start(np.array([1, 2, 3]))
 
-  # Temporary tests for legacy get_pad_value and dataset_from_dictionary;
-  # removed when those helpers are deleted in the caller-migration change.
-  def test_get_pad_value(self):
-    self.assertEqual(
-        dataset_utils.get_pad_value('choice'), types.PADDING_VALUES['choice']
+  def test_with_subject_id_preserves_subclass_dataclass_fields(self):
+    plain_dataset = neuro_dataset.NeuroDataset(
+        dictionary={'spikes': np.zeros((2, 4))},
+        task_type='twostep',
     )
-    self.assertEqual(dataset_utils.get_pad_value('unknown_feature'), -1)
+    labeled_plain = dataset_utils.with_subject_id(plain_dataset, 7)
+    self.assertIs(type(labeled_plain), neuro_dataset.NeuroDataset)
+    self.assertTrue(labeled_plain.has_subject_index)
+    self.assertEqual(labeled_plain.task_type, 'twostep')
+    np.testing.assert_array_equal(
+        labeled_plain.dictionary['subject_id'], np.array([7, 7], dtype=int)
+    )
 
-  def test_dataset_from_dictionary_per_session_padding(self):
-    choices = np.zeros((2, 10), dtype=int)
-    rewards = np.ones((2, 10), dtype=int)
-    padding = np.zeros((2, 10), dtype=bool)
-    padding[0, 8:] = True  # 2 padded trials in session 0 -> 8 valid
-    padding[1, 5:] = True  # 5 padded trials in session 1 -> 5 valid
-    data_dict = {
-        'choice': choices,
-        'reward': rewards,
-        'padding': padding,
-    }
-    dataset = dataset_utils.dataset_from_dictionary(data_dict)
-    self.assertIsInstance(dataset, types.NeuroDataset)
-    self.assertFalse(dataset.has_subject_index)
-    self.assertLen(dataset.sessions[0].trials, 8)
-    self.assertLen(dataset.sessions[1].trials, 5)
-    self.assertIsInstance(dataset.sessions[0].trials[0], types.BanditTrial)
+    choice_dataset = types.BehavioralChoiceDataset(
+        dictionary={
+            'choice': np.zeros((2, 4), dtype=int),
+            'reward': np.ones((2, 4), dtype=int),
+        },
+        agent_signature=(),
+        task_type='novelty_bandit',
+    )
+    labeled_choice = dataset_utils.with_subject_id(choice_dataset, 3)
+    self.assertIs(type(labeled_choice), types.BehavioralChoiceDataset)
+    self.assertTrue(labeled_choice.has_subject_index)
+    self.assertEqual(labeled_choice.agent_signature, ())
+    self.assertEqual(labeled_choice.task_type, 'novelty_bandit')
+    np.testing.assert_array_equal(
+        labeled_choice.dictionary['subject_id'], np.array([3, 3], dtype=int)
+    )
 
-  def test_dataset_from_dictionary_metadata_and_subject_auto_detection(self):
-    data_dict = {
-        'choice': np.array([[0, 1], [1, 0]], dtype=int),
-        'reward': np.array([[1, 0], [0, 1]], dtype=int),
-        'subject_id': np.array([3, 7], dtype=int),
-        'task_type': 'two_armed_bandit',
-        'agent_signature': [
-            {'name': 'choice', 'dtype': 'int', 'n_values': 2},
-            {'name': 'reward', 'dtype': 'int', 'n_values': 2},
-        ],
-    }
-    dataset = dataset_utils.dataset_from_dictionary(data_dict)
-    self.assertIsInstance(dataset, types.NeuroDataset)
-    self.assertTrue(dataset.has_subject_index)
-    self.assertEqual(dataset.subject_ids, (3, 7))
-    self.assertEqual(dataset.sessions[0].subject_id, 3)
-    self.assertEqual(dataset.sessions[1].subject_id, 7)
-    self.assertEqual(dataset.task_type, 'two_armed_bandit')
-    self.assertLen(dataset.agent_signature, 2)
-    self.assertNotIn('task_type', dataset.dictionary)
-    self.assertNotIn('agent_signature', dataset.dictionary)
+    subclass_dataset = _CustomNeuroDataset(
+        dictionary={'spikes': np.zeros((2, 4))},
+        inputs={'features': np.ones((2, 3))},
+        targets={'labels': np.zeros((2, 3))},
+    )
+    labeled_subclass = dataset_utils.with_subject_id(subclass_dataset, 5)
+    self.assertIs(type(labeled_subclass), _CustomNeuroDataset)
+    self.assertTrue(labeled_subclass.has_subject_index)
+    self.assertIs(labeled_subclass.inputs, subclass_dataset.inputs)
+    self.assertIs(labeled_subclass.targets, subclass_dataset.targets)
+    np.testing.assert_array_equal(
+        labeled_subclass.dictionary['subject_id'], np.array([5, 5], dtype=int)
+    )
 
-  def test_dataset_from_dictionary_integer_and_list_padding(self):
-    choices = np.zeros((2, 10), dtype=int)
-    rewards = np.ones((2, 10), dtype=int)
-    # Integer array padding
-    padding_int = np.zeros((2, 10), dtype=int)
-    padding_int[0, 8:] = 1
-    padding_int[1, 5:] = 1
-    int_dict = {
-        'choice': choices,
-        'reward': rewards,
-        'padding': padding_int,
-    }
-    ds = dataset_utils.dataset_from_dictionary(int_dict)
-    self.assertLen(ds.sessions[0].trials, 8)
-    self.assertLen(ds.sessions[1].trials, 5)
+  def test_merge_and_zipper_merge_preserve_plain_neuro_dataset_and_mixed(self):
+    plain0 = neuro_dataset.NeuroDataset(
+        dictionary={'choice': np.array([[0, 2, 1]], dtype=int)}
+    )
+    plain1 = neuro_dataset.NeuroDataset(
+        dictionary={'choice': np.array([[2, 1, 0]], dtype=int)}
+    )
+    merged_plain = dataset_utils.merge_datasets([plain0, plain1])
+    zipped_plain = dataset_utils.zipper_merge_datasets(plain0, plain1)
+    self.assertNotIsInstance(merged_plain, types.BehavioralChoiceDataset)
+    self.assertNotIsInstance(zipped_plain, types.BehavioralChoiceDataset)
 
-    # Nested list padding
-    list_dict = {
-        'choice': choices,
-        'reward': rewards,
-        'padding': padding_int.tolist(),
-    }
-    ds_list = dataset_utils.dataset_from_dictionary(list_dict)
-    self.assertLen(ds_list.sessions[0].trials, 8)
-    self.assertLen(ds_list.sessions[1].trials, 5)
+    # Mixed merge where shared keys drop 'choice' falls back to NeuroDataset.
+    choice_ds = types.BehavioralChoiceDataset(
+        dictionary={
+            'choice': np.array([[0, 1]], dtype=int),
+            'spikes': np.ones((1, 2)),
+        }
+    )
+    neural_only = neuro_dataset.NeuroDataset(
+        dictionary={'spikes': np.zeros((1, 2))}
+    )
+    merged_mixed = dataset_utils.merge_datasets([choice_ds, neural_only])
+    zipped_mixed = dataset_utils.zipper_merge_datasets(choice_ds, neural_only)
+    self.assertNotIsInstance(merged_mixed, types.BehavioralChoiceDataset)
+    self.assertNotIsInstance(zipped_mixed, types.BehavioralChoiceDataset)
+    self.assertEqual(merged_mixed.n_sessions, 2)
+    self.assertEqual(zipped_mixed.n_sessions, 2)
+
+    single_plain_override = dataset_utils.merge_datasets(
+        [plain0], task_type='twostep'
+    )
+    self.assertEqual(single_plain_override.task_type, 'twostep')
+    override_sig = (
+        types.ArgSpec(
+            name='choice', dtype='int', n_values=2, should_shift=True
+        ),
+    )
+    single_choice_override = dataset_utils.merge_datasets(
+        [choice_ds],
+        agent_signature=override_sig,
+        task_type='two_armed_bandit',
+    )
+    self.assertEqual(single_choice_override.agent_signature, override_sig)
+    self.assertEqual(single_choice_override.task_type, 'two_armed_bandit')
 
 
 if __name__ == '__main__':

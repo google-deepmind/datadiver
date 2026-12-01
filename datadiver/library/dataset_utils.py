@@ -24,24 +24,19 @@ from typing import Any, Literal, TypeVar, cast
 from datadiver.library import choice_prediction_dataset
 from datadiver.library import jax_model_fitting
 from datadiver.library import neuro_dataset
-from datadiver.library import types
 import jax
 import numpy as np
 
-# Preserves the concrete dataset subtype (NeuroDataset vs
-# BehavioralChoiceDataset) across generic transforms like with_subject_id,
-# zipper_merge_datasets, and merge_datasets.
-# Temporary union with legacy types.NeuroDataset while callers migrate; narrowed
-# to neuro_dataset.NeuroDataset once types.NeuroDataset is removed.
-_DatasetT = TypeVar(
-    "_DatasetT", bound=neuro_dataset.NeuroDataset | types.NeuroDataset
-)
+# Preserves dataset types across with_subject_id (including arbitrary
+# NeuroDataset subclasses) and NeuroDataset vs BehavioralChoiceDataset across
+# zipper_merge_datasets and merge_datasets.
+_DatasetT = TypeVar("_DatasetT", bound=neuro_dataset.NeuroDataset)
 _SENTINEL = object()
 
-ignore_matrix = choice_prediction_dataset.ignore_matrix
 format_data_for_next_choice_prediction = (
     choice_prediction_dataset.format_data_for_next_choice_prediction
 )
+dataset_from_dictionary = neuro_dataset.BehavioralChoiceDataset.from_dictionary
 
 
 def zipper_merge_lists(
@@ -95,42 +90,15 @@ def padding_matrix(dictionary: Mapping[str, Any]) -> np.ndarray | None:
 def with_subject_id(dataset: _DatasetT, subject_id: int) -> _DatasetT:
   """Returns a copy of `dataset` with every session labeled as `subject_id`."""
   subject_id = int(subject_id)
-  # Temporary branch for legacy types.NeuroDataset; removed once callers
-  # migrate to neuro_dataset.NeuroDataset.
-  if isinstance(dataset, types.NeuroDataset):
-    n_sess = (
-        np.asarray(dataset.dictionary["choice"]).shape[0]
-        if "choice" in dataset.dictionary
-        else len(dataset.sessions)
-    )
-    return cast(
-        _DatasetT,
-        dataclasses.replace(
-            dataset,
-            sessions=[
-                dataclasses.replace(session, subject_id=subject_id)
-                for session in dataset.sessions
-            ],
-            dictionary={
-                **dataset.dictionary,
-                "subject_id": np.full(n_sess, subject_id, dtype=int),
-            },
-            has_subject_index=True,
-        ),
-    )
-  n_sess = dataset.n_sessions
   new_dict = {
       **dataset.dictionary,
-      "subject_id": np.full(n_sess, subject_id, dtype=int),
+      "subject_id": np.full(dataset.n_sessions, subject_id, dtype=int),
   }
-  kwargs: dict[str, Any] = {
-      "dictionary": new_dict,
-      "has_subject_index": True,
-      "task_type": dataset.task_type,
-  }
-  if isinstance(dataset, neuro_dataset.BehavioralChoiceDataset):
-    kwargs["agent_signature"] = dataset.agent_signature
-  return type(dataset)(**kwargs)
+  return dataclasses.replace(
+      dataset,
+      dictionary=new_dict,
+      has_subject_index=True,
+  )
 
 
 def zipper_merge_datasets(
@@ -175,30 +143,8 @@ def zipper_merge_datasets(
 
   task = task_type or dataset0.task_type
   has_subj = dataset0.has_subject_index or dataset1.has_subject_index
-  # Temporary branch for legacy types.NeuroDataset; removed once callers
-  # migrate to neuro_dataset.NeuroDataset.
-  if isinstance(dataset0, types.NeuroDataset) and isinstance(
-      dataset1, types.NeuroDataset
-  ):
-    sig = (
-        tuple(agent_signature)
-        if agent_signature is not None
-        else dataset0.agent_signature
-    )
-    return cast(
-        _DatasetT,
-        types.NeuroDataset(
-            sessions=zipper_merge_lists(dataset0.sessions, dataset1.sessions),
-            dictionary=merged_dict,
-            agent_signature=sig,
-            has_subject_index=has_subj,
-            task_type=task,
-        ),
-    )
-
-  is_choice = (
-      "choice" in merged_dict
-      or isinstance(dataset0, neuro_dataset.BehavioralChoiceDataset)
+  is_choice = "choice" in merged_dict and (
+      isinstance(dataset0, neuro_dataset.BehavioralChoiceDataset)
       or isinstance(dataset1, neuro_dataset.BehavioralChoiceDataset)
       or agent_signature is not None
   )
@@ -234,7 +180,7 @@ def merge_datasets(
   """Concatenates multiple datasets along the session dimension."""
   if not datasets:
     raise ValueError("Cannot merge an empty sequence of datasets.")
-  if len(datasets) == 1:
+  if len(datasets) == 1 and agent_signature is None and task_type is None:
     return datasets[0]
 
   first = datasets[0]
@@ -259,32 +205,8 @@ def merge_datasets(
 
   task = task_type or first.task_type
   has_subj = any(ds.has_subject_index for ds in datasets)
-  # Temporary branch for legacy types.NeuroDataset; removed once callers
-  # migrate to neuro_dataset.NeuroDataset.
-  if all(isinstance(ds, types.NeuroDataset) for ds in datasets):
-    legacy_datasets = cast(Sequence[types.NeuroDataset], datasets)
-    sessions: list[types.NeuroSession] = []
-    for ds in legacy_datasets:
-      sessions.extend(ds.sessions)
-    sig = (
-        tuple(agent_signature)
-        if agent_signature is not None
-        else legacy_datasets[0].agent_signature
-    )
-    return cast(
-        _DatasetT,
-        types.NeuroDataset(
-            sessions=sessions,
-            dictionary=merged_dict,
-            agent_signature=sig,
-            has_subject_index=has_subj,
-            task_type=task,
-        ),
-    )
-
-  is_choice = (
-      "choice" in merged_dict
-      or any(
+  is_choice = "choice" in merged_dict and (
+      any(
           isinstance(ds, neuro_dataset.BehavioralChoiceDataset)
           for ds in datasets
       )
@@ -314,10 +236,8 @@ def merge_datasets(
   return cast(_DatasetT, result)
 
 
-# Temporary union accepting legacy types.NeuroDataset during caller migration;
-# narrowed to BehavioralChoiceDataset once types.NeuroDataset is removed.
 def save_dataset_json(
-    dataset: neuro_dataset.BehavioralChoiceDataset | types.NeuroDataset,
+    dataset: neuro_dataset.BehavioralChoiceDataset,
     path: str | pathlib.Path,
 ) -> None:
   """Serializes a `BehavioralChoiceDataset` to a standardized JSON file."""
@@ -344,12 +264,9 @@ def save_dataset_json(
   path_obj.write_text(text, encoding="utf-8")
 
 
-# Temporary Any return annotation while param_explorer/app.py still annotates
-# legacy types.NeuroDataset; narrowed to BehavioralChoiceDataset once callers
-# migrate in the follow-up CL.
 def load_dataset_json(
     path: str | pathlib.Path,
-) -> Any:
+) -> neuro_dataset.BehavioralChoiceDataset:
   """Loads a `BehavioralChoiceDataset` from a standardized JSON file."""
   text = pathlib.Path(path).read_text(encoding="utf-8")
   payload = json.loads(text)
@@ -376,10 +293,8 @@ def load_dataset_json(
   )
 
 
-# Temporary union accepting legacy types.NeuroDataset during caller migration;
-# narrowed to BehavioralChoiceDataset once types.NeuroDataset is removed.
 def fit_dataset_subjects(
-    dataset: neuro_dataset.BehavioralChoiceDataset | types.NeuroDataset,
+    dataset: neuro_dataset.BehavioralChoiceDataset,
     agent_fun: jax_model_fitting.ChoicePredictionAgentFunction,
     *,
     n_params: int = 10,
@@ -585,185 +500,3 @@ def _deserialize_dictionary(payload: Mapping[str, Any]) -> dict[str, Any]:
   if payload.get("scalar_names") is not None:
     out["scalar_names"] = [str(name) for name in payload["scalar_names"]]
   return out
-
-
-# --- Backward-Compatibility Helpers ---
-# Temporary legacy helper kept while callers migrate to PADDING_VALUES; removed
-# once synthetic_data and external callers switch to PADDING_VALUES directly.
-def get_pad_value(key: str) -> Any:
-  """Returns the default padding value for a dictionary key."""
-  return neuro_dataset.PADDING_VALUES.get(key, -1)
-
-
-# Temporary legacy helper kept while callers migrate off NeuroSession; removed
-# once legacy session classes are deleted.
-def build_sessions_from_dictionary(
-    dictionary: Mapping[str, Any],
-    task_type: types.TaskType | None = None,
-    *,
-    trial_class: type[types.BanditTrial] | None = None,
-    include_padded_trials: bool = False,
-) -> list[types.NeuroSession]:
-  """Reconstructs `NeuroSession` objects from a session dictionary."""
-  choices = np.asarray(dictionary["choice"])
-  rewards = np.asarray(dictionary["reward"])
-  n_sessions, n_trials = choices.shape
-  ignores = (
-      np.asarray(dictionary["ignore"], dtype=bool)
-      if "ignore" in dictionary
-      else np.zeros_like(choices, dtype=bool)
-  )
-  paddings = (
-      np.asarray(dictionary["padding"], dtype=bool)
-      if "padding" in dictionary
-      else (choices == -1)
-  )
-  instructed = (
-      np.asarray(dictionary["instructed"], dtype=bool)
-      if "instructed" in dictionary
-      else np.zeros_like(choices, dtype=bool)
-  )
-  scalars = (
-      np.asarray(dictionary["scalars"]) if "scalars" in dictionary else None
-  )
-  scalar_names = (
-      [str(name) for name in dictionary["scalar_names"]]
-      if "scalar_names" in dictionary
-      else None
-  )
-  novel_options = (
-      np.asarray(dictionary["novel_option"])
-      if "novel_option" in dictionary
-      else None
-  )
-  outcomes = (
-      np.asarray(dictionary["outcome"]) if "outcome" in dictionary else None
-  )
-  stimuli = (
-      np.asarray(dictionary["stimulus"]) if "stimulus" in dictionary else None
-  )
-  subject_ids = (
-      np.asarray(dictionary["subject_id"], dtype=int).reshape(-1)
-      if "subject_id" in dictionary
-      else None
-  )
-
-  resolved_cls = trial_class
-  if resolved_cls is None:
-    if task_type == "novelty_bandit":
-      resolved_cls = types.BanditTrialWithNovelOption
-    elif task_type == "twostep":
-      resolved_cls = types.TwoStepTrial
-    else:
-      resolved_cls = types.BanditTrial
-
-  reward_is_int = bool(np.issubdtype(rewards.dtype, np.integer))
-  stimulus_is_int = (
-      bool(np.issubdtype(stimuli.dtype, np.integer))
-      if stimuli is not None
-      else True
-  )
-  is_novel = issubclass(resolved_cls, types.BanditTrialWithNovelOption)
-  is_twostep = issubclass(resolved_cls, types.TwoStepTrial)
-  is_stimulus = issubclass(resolved_cls, types.BanditTrialWithStimulus)
-  cls_ctor: Any = resolved_cls
-
-  sessions: list[types.NeuroSession] = []
-  for i in range(n_sessions):
-    trials: list[types.NeuroTimestep] = []
-    for j in range(n_trials):
-      if not include_padded_trials and bool(paddings[i, j]):
-        continue
-      trial_scalars = scalars[i, j] if scalars is not None else None
-      common_kwargs = dict(
-          choice=int(choices[i, j]),
-          reward=int(rewards[i, j]) if reward_is_int else float(rewards[i, j]),
-          instructed=bool(instructed[i, j]),
-          ignore=bool(ignores[i, j]),
-          scalars=trial_scalars,
-          scalar_names=scalar_names,
-          padding=bool(paddings[i, j]),
-      )
-      if is_novel:
-        trials.append(
-            cls_ctor(
-                novel_option=(
-                    int(novel_options[i, j]) if novel_options is not None else 0
-                ),
-                **common_kwargs,
-            )
-        )
-      elif is_twostep:
-        trials.append(
-            cls_ctor(
-                outcome=int(outcomes[i, j]) if outcomes is not None else 0,
-                **common_kwargs,
-            )
-        )
-      elif is_stimulus:
-        if stimuli is None:
-          stim_val: int | float = 0
-        elif stimulus_is_int:
-          stim_val = int(stimuli[i, j])
-        else:
-          stim_val = float(stimuli[i, j])
-        trials.append(cls_ctor(stimulus=stim_val, **common_kwargs))
-      else:
-        trials.append(cls_ctor(**common_kwargs))
-    sid = int(subject_ids[i]) if subject_ids is not None else None
-    sessions.append(types.NeuroSession(trials=trials, subject_id=sid))
-  return sessions
-
-
-# Temporary legacy factory kept while callers migrate to
-# BehavioralChoiceDataset.from_dictionary; removed once caller migration
-# completes.
-def dataset_from_dictionary(
-    dictionary: Mapping[str, Any],
-    agent_signature: Sequence[types.ArgSpec] | None = None,
-    *,
-    task_type: types.TaskType | None = None,
-    has_subject_index: bool | None = None,
-    trial_class: type[types.BanditTrial] | None = None,
-    include_padded_trials: bool = False,
-) -> types.NeuroDataset:
-  """Constructs a legacy `types.NeuroDataset` from a feature dictionary."""
-  resolved_task_type: types.TaskType | None = task_type
-  resolved_sig_raw = agent_signature
-  clean_dict: dict[str, Any] = {}
-  for key, value in dictionary.items():
-    if key == "task_type":
-      if resolved_task_type is None and value is not None:
-        resolved_task_type = types.to_task_type(value)
-    elif key == "agent_signature":
-      if resolved_sig_raw is None and value is not None:
-        resolved_sig_raw = [
-            types.ArgSpec.from_dict(spec) if isinstance(spec, Mapping) else spec
-            for spec in value
-        ]
-    elif key == "scalar_names":
-      clean_dict[key] = [str(name) for name in value]
-    else:
-      clean_dict[key] = np.asarray(value)
-  if "padding" not in clean_dict:
-    clean_dict["padding"] = clean_dict["choice"] == -1
-  if "ignore" not in clean_dict:
-    clean_dict["ignore"] = ignore_matrix(clean_dict)
-
-  sig = tuple(resolved_sig_raw) if resolved_sig_raw is not None else ()
-  if has_subject_index is None:
-    has_subject_index = "subject_id" in clean_dict
-
-  sessions = build_sessions_from_dictionary(
-      clean_dict,
-      task_type=resolved_task_type,
-      trial_class=trial_class,
-      include_padded_trials=include_padded_trials,
-  )
-  return types.NeuroDataset(
-      sessions=sessions,
-      dictionary=clean_dict,
-      agent_signature=sig,
-      has_subject_index=bool(has_subject_index),
-      task_type=resolved_task_type,
-  )

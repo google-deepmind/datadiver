@@ -14,6 +14,8 @@
 
 """Unit tests for NeuroDataset and BehavioralChoiceDataset."""
 
+import dataclasses
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from datadiver.library import dataset_utils
@@ -226,10 +228,71 @@ class NeuroDatasetTest(parameterized.TestCase):
     )
 
   def test_core_types_reexports(self):
+    self.assertIs(types.NeuroDataset, neuro_dataset.NeuroDataset)
     self.assertIs(
         types.BehavioralChoiceDataset, neuro_dataset.BehavioralChoiceDataset
     )
     self.assertIs(types.PADDING_VALUES, neuro_dataset.PADDING_VALUES)
+
+  def test_neuro_dataset_excludes_sessions_inputs_and_targets(self):
+    dataset = neuro_dataset.NeuroDataset(
+        dictionary={
+            "spikes": np.zeros((3, 4)),
+            "subject_id": np.array([[0], [1], [0]], dtype=int),
+        },
+        has_subject_index=True,
+        task_type="twostep",
+    )
+    field_names = [
+        field.name for field in dataclasses.fields(neuro_dataset.NeuroDataset)
+    ]
+    self.assertEqual(
+        field_names, ["dictionary", "has_subject_index", "task_type"]
+    )
+    self.assertFalse(hasattr(dataset, "sessions"))
+    self.assertFalse(hasattr(dataset, "inputs"))
+    self.assertFalse(hasattr(dataset, "targets"))
+
+    sliced_dataset = dataset.slice(lambda array: array[:2])
+    self.assertEqual(sliced_dataset.n_sessions, 2)
+    self.assertTrue(sliced_dataset.has_subject_index)
+    self.assertEqual(sliced_dataset.task_type, "twostep")
+
+  def test_behavioral_choice_dataset_slice_and_readonly_properties(self):
+    choice_dataset = neuro_dataset.BehavioralChoiceDataset(
+        dictionary={
+            "choice": np.array([[0, 0], [0, 0]], dtype=int),
+            "reward": np.array([[1, 0], [0, 1]], dtype=int),
+        },
+        agent_signature=(),
+        has_subject_index=True,
+        task_type="novelty_bandit",
+    )
+    self.assertFalse(hasattr(choice_dataset, "sessions"))
+    self.assertEqual(choice_dataset.n_arms, 3)
+
+    sliced_dataset = choice_dataset.slice(lambda array: array[1:])
+    self.assertEqual(sliced_dataset.n_sessions, 1)
+    self.assertEqual(sliced_dataset.agent_signature, ())
+    self.assertTrue(sliced_dataset.has_subject_index)
+    self.assertEqual(sliced_dataset.task_type, "novelty_bandit")
+    np.testing.assert_array_equal(
+        sliced_dataset.inputs["choice"], np.array([[0]])
+    )
+    np.testing.assert_array_equal(
+        sliced_dataset.targets["next_choice"], np.array([[0]])
+    )
+
+    self.assertIsNone(neuro_dataset.BehavioralChoiceDataset.inputs.fset)
+    self.assertIsNone(neuro_dataset.BehavioralChoiceDataset.targets.fset)
+    with self.assertRaisesRegex(
+        AttributeError, "can't set attribute|no setter"
+    ):
+      setattr(choice_dataset, "inputs", {"choice": np.array([[1]])})
+    with self.assertRaisesRegex(
+        AttributeError, "can't set attribute|no setter"
+    ):
+      setattr(choice_dataset, "targets", {"next_choice": np.array([[0]])})
 
   def test_padding_values_defaults(self):
     self.assertEqual(
@@ -299,15 +362,38 @@ class NeuroDatasetTest(parameterized.TestCase):
     )
     self.assertEqual(all_padded_bandit.n_arms, 2)
 
-    custom_inputs = {"choice": np.array([[1]])}
-    custom_targets = {
-        "next_choice": np.array([[0]]),
-        "ignore": np.array([[False]]),
+  def test_dataclass_replace_and_asdict(self):
+    empty_dict: dict[str, np.ndarray] = {}
+    empty_spec = neuro_dataset.BehavioralChoiceDataset(dictionary=empty_dict)
+    self.assertEmpty(empty_dict)
+    replaced_empty = dataclasses.replace(
+        empty_spec, task_type="two_armed_bandit"
+    )
+    self.assertEqual(replaced_empty.task_type, "two_armed_bandit")
+
+    choice_dict = {
+        "choice": np.array([[0, 1, 0, 1]], dtype=int),
+        "reward": np.array([[1, 0, 1, 0]], dtype=int),
     }
-    inferred_ds.inputs = custom_inputs
-    inferred_ds.targets = custom_targets
-    self.assertIs(inferred_ds.inputs, custom_inputs)
-    self.assertIs(inferred_ds.targets, custom_targets)
+    b_ds = neuro_dataset.BehavioralChoiceDataset.from_dictionary(choice_dict)
+    _ = b_ds.inputs
+
+    # Replace dictionary with new choices.
+    new_choice_dict = {
+        "choice": np.array([[1, 1, 1, 1]], dtype=int),
+        "reward": np.array([[0, 0, 0, 0]], dtype=int),
+    }
+    replaced = dataclasses.replace(b_ds, dictionary=new_choice_dict)
+    # Replaced dataset must reflect the new dictionary on its inputs property.
+    np.testing.assert_array_equal(
+        replaced.inputs["choice"], np.array([[1, 1, 1]])
+    )
+
+    # asdict must succeed without evaluating properties as fields.
+    ds_dict = dataclasses.asdict(b_ds)
+    self.assertNotIn("inputs", ds_dict)
+    self.assertNotIn("targets", ds_dict)
+    self.assertIn("dictionary", ds_dict)
 
 
 if __name__ == "__main__":

@@ -18,14 +18,18 @@ import collections
 from collections.abc import Callable, Mapping, Sequence
 import copy
 import functools
-from typing import Any
+from typing import Any, TypeVar
 
 import chex
 from datadiver.library import dataset_utils
+from datadiver.library import neuro_dataset
 from datadiver.library import types
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+
+_DatasetT = TypeVar('_DatasetT', bound=neuro_dataset.NeuroDataset)
 
 
 class NoMoreTrialsInSessionError(ValueError):
@@ -416,7 +420,7 @@ def _stack_and_pad_to_n_trials(
     key: str, arrays: Sequence[Any], n_trials: int
 ) -> np.ndarray:
   """Stacks per-session arrays and pads along axis 1 to `n_trials`."""
-  pad_value = dataset_utils.get_pad_value(key)
+  pad_value = neuro_dataset.PADDING_VALUES.get(key, -1)
   non_empty = [
       np.asarray(arr) if len(arr) > 0 else np.empty((0,)) for arr in arrays
   ]
@@ -472,14 +476,14 @@ def _copy_array_tree(array_tree: Any) -> Any:
 
 
 def environment_from_dataset(
-    dataset: types.NeuroDataset,
+    dataset: neuro_dataset.NeuroDataset,
     observation_names: Sequence[str] | None = None,
     observation_should_shift: Sequence[bool] | None = None,
     rng_seed: int = 0,
     *,
     task_type: types.TaskType | None = None,
 ) -> PayoutMatrixObservationEnvironment:
-  """Constructs a closed-loop environment from a `NeuroDataset`.
+  """Constructs a closed-loop environment from a behavioural dataset.
 
   Args:
     dataset: Source behavioural dataset providing session dimensions, reward
@@ -499,13 +503,20 @@ def environment_from_dataset(
     two-step tasks).
   """
   dictionary = dataset.dictionary
+  if 'choice' not in dictionary:
+    raise ValueError("Dataset dictionary must contain 'choice'.")
   choices = np.asarray(dictionary['choice'])
-  rewards = np.asarray(dictionary['reward'])
+  rewards = (
+      np.asarray(dictionary['reward'])
+      if 'reward' in dictionary
+      else np.zeros_like(choices)
+  )
   n_sessions, n_trials = choices.shape
   rng = np.random.RandomState(rng_seed)
 
-  task_type = task_type if task_type is not None else dataset.task_type
-  n_arms = dataset.n_arms
+  if task_type is None:
+    task_type = dataset.task_type
+  n_arms = getattr(dataset, 'n_arms', None)
   padding = dataset_utils.padding_matrix(dictionary)
 
   reward_probs: np.ndarray | None = None
@@ -530,6 +541,15 @@ def environment_from_dataset(
   elif reward_probs is not None:
     n_arms = reward_probs.shape[-1]
 
+  if n_arms is None:
+    min_arms = 3 if task_type == 'novelty_bandit' else 2
+    valid_choices = choices[choices >= 0]
+    n_arms = (
+        max(min_arms, int(np.max(valid_choices)) + 1)
+        if valid_choices.size > 0
+        else min_arms
+    )
+
   if payouts is None and reward_probs is None:
     # Fallback when reward_probs were not stored in scalars: estimate empirical
     # arm reward probability per session (defaulting to 0.5).
@@ -545,7 +565,9 @@ def environment_from_dataset(
 
   if payouts is None and reward_probs is not None:
     clipped_probs = np.clip(np.nan_to_num(reward_probs, nan=0.0), 0.0, 1.0)
-    payouts = rng.binomial(1, clipped_probs).astype(int)
+    is_float_reward = np.issubdtype(rewards.dtype, np.floating)
+    payout_dtype = float if is_float_reward else int
+    payouts = rng.binomial(1, clipped_probs).astype(payout_dtype)
     target_choices = (
         np.asarray(dictionary['outcome'])
         if (task_type == 'twostep' and 'outcome' in dictionary)
@@ -558,9 +580,9 @@ def environment_from_dataset(
     )
     for arm in range(n_arms):
       chosen_arm = valid_mask & (target_choices == arm)
-      payouts[chosen_arm, arm] = rewards[chosen_arm].astype(int)
+      payouts[chosen_arm, arm] = rewards[chosen_arm].astype(payout_dtype)
     if padding is not None:
-      payouts[padding] = -1
+      payouts[padding] = -1.0 if is_float_reward else -1
 
   assert payouts is not None
 
@@ -647,7 +669,6 @@ def generate_synthetic_dataset(
     rng_key: chex.PRNGKey | None = None,
     init_agent_state: Any = None,
     reward_attr_name: str | None = 'payout',
-    trial_class: type[types.BanditTrial] | None = None,
     scalars_to_add: np.ndarray | None = None,
     scalar_names_to_add: Sequence[str] | None = None,
     add_probs_and_state_to_scalars: bool = False,
@@ -655,8 +676,8 @@ def generate_synthetic_dataset(
     agentfun: Callable[..., tuple[chex.Array, Any]] | None = None,
     agent_signature: Sequence[types.ArgSpec] | None = None,
     task_type: types.TaskType | None = None,
-) -> types.NeuroDataset:
-  """Generates a closed-loop synthetic `NeuroDataset` by rolling out `agent_fun`.
+) -> types.BehavioralChoiceDataset:
+  """Generates a closed-loop synthetic `BehavioralChoiceDataset` rollout.
 
   Args:
     agent_fun: Choice prediction model callable accepting keyword arguments
@@ -670,7 +691,6 @@ def generate_synthetic_dataset(
     init_agent_state: Initial agent state at trial 0 (defaults to `None`).
     reward_attr_name: Environment attribute to record (e.g. `'payout'`), or
       `None` to skip.
-    trial_class: Optional `BanditTrial` subclass for session trials.
     scalars_to_add: Optional array of scalars from the reference dataset (such
       as `reward_probs`) to include in the synthetic dataset.
     scalar_names_to_add: Names corresponding to the last dimension of
@@ -678,12 +698,12 @@ def generate_synthetic_dataset(
     add_probs_and_state_to_scalars: Whether to append simulated `choice_prob`
       and `agent_state` trajectories to `scalars`.
     agentfun: Alias for `agent_fun`.
-    agent_signature: Optional sequence of `ArgSpec` used to format next-choice
-      prediction inputs and targets on the returned `NeuroDataset`.
-    task_type: Task family to record on the returned NeuroDataset.
+    agent_signature: Optional sequence of `ArgSpec` configuring next-choice
+      prediction inputs and targets on the returned `BehavioralChoiceDataset`.
+    task_type: Task family to record on the returned BehavioralChoiceDataset.
 
   Returns:
-    A synthetic `NeuroDataset`.
+    A synthetic `BehavioralChoiceDataset`.
   """
   resolved_agent_fun = agent_fun if agent_fun is not None else agentfun
   if resolved_agent_fun is None:
@@ -706,17 +726,23 @@ def generate_synthetic_dataset(
     scalars_to_add = np.asarray(scalars_to_add)[:n_sessions, :n_trials, :]
 
   all_choices = np.full(
-      (n_sessions, n_trials), dataset_utils.get_pad_value('choice'), dtype=int
+      (n_sessions, n_trials),
+      neuro_dataset.PADDING_VALUES['choice'],
+      dtype=int,
   )
   all_rewards = np.full(
-      (n_sessions, n_trials), dataset_utils.get_pad_value('reward'), dtype=float
+      (n_sessions, n_trials),
+      neuro_dataset.PADDING_VALUES['reward'],
+      dtype=float,
   )
   all_padding = np.full(
-      (n_sessions, n_trials), dataset_utils.get_pad_value('padding'), dtype=bool
+      (n_sessions, n_trials),
+      neuro_dataset.PADDING_VALUES['padding'],
+      dtype=bool,
   )
   all_instructed = np.full(
       (n_sessions, n_trials),
-      dataset_utils.get_pad_value('instructed'),
+      neuro_dataset.PADDING_VALUES['instructed'],
       dtype=bool,
   )
 
@@ -790,7 +816,10 @@ def generate_synthetic_dataset(
       all_features['agent_state'][session].append(flat_state)
 
       choice, reward, instructed = env.step(attempted_choice)
-      obs = env.current_observation()
+      if isinstance(env, PayoutMatrixObservationEnvironment):
+        obs = PayoutMatrixObservationEnvironment.current_observation(env)
+      else:
+        obs = env.current_observation()
       if not reward_type_is_set:
         reward_type = float if isinstance(reward, float) else int
         reward_type_is_set = True
@@ -839,11 +868,63 @@ def generate_synthetic_dataset(
     dataset_dict['scalars'] = all_scalars
     dataset_dict['scalar_names'] = scalar_names
 
-  return dataset_utils.dataset_from_dictionary(
+  if agent_signature is None:
+    if not reward_type_is_set and np.issubdtype(
+        np.asarray(getattr(env, '_payout_matrix', 0)).dtype, np.floating
+    ):
+      reward_type = float
+    reward_dtype = 'float' if reward_type is float else 'int'
+    valid_rewards = dataset_dict['reward'][~all_padding]
+    if reward_dtype == 'int':
+      reward_n_values: int | None = (
+          max(2, int(np.max(valid_rewards)) + 1)
+          if valid_rewards.size > 0
+          else 2
+      )
+    else:
+      reward_n_values = None
+    derived_sig = [
+        types.ArgSpec(
+            name='choice', dtype='int', n_values=n_arms, should_shift=True
+        ),
+        types.ArgSpec(
+            name='reward',
+            dtype=reward_dtype,
+            n_values=reward_n_values,
+            should_shift=True,
+        ),
+    ]
+    obs_shifts = getattr(env, '_observation_should_shift', {})
+    for obs_name in env.observation_names:
+      obs_arr = np.asarray(dataset_dict[obs_name])
+      obs_dtype = (
+          'float' if np.issubdtype(obs_arr.dtype, np.floating) else 'int'
+      )
+      if obs_dtype == 'int':
+        valid_obs = obs_arr[obs_arr >= 0]
+        obs_n_values: int | None = (
+            max(2, int(np.max(valid_obs)) + 1)
+            if valid_obs.size > 0
+            else n_arms
+        )
+      else:
+        obs_n_values = None
+      derived_sig.append(
+          types.ArgSpec(
+              name=obs_name,
+              dtype=obs_dtype,
+              n_values=obs_n_values,
+              should_shift=not bool(obs_shifts.get(obs_name, False)),
+          )
+      )
+    resolved_signature: Sequence[types.ArgSpec] = tuple(derived_sig)
+  else:
+    resolved_signature = agent_signature
+
+  return types.BehavioralChoiceDataset.from_dictionary(
       dataset_dict,
-      agent_signature=agent_signature,
+      agent_signature=resolved_signature,
       task_type=task_type,
-      trial_class=trial_class,
   )
 
 
@@ -851,18 +932,17 @@ def generate_crossfold_validation_dataset(
     agentfun: Callable[..., tuple[chex.Array, chex.ArrayTree]],
     params_to_apply_to_dataset_1: chex.ArrayTree,
     params_to_apply_to_dataset_0: chex.ArrayTree,
-    dataset0: types.NeuroDataset,
-    dataset1: types.NeuroDataset,
+    dataset0: _DatasetT,
+    dataset1: _DatasetT,
     rng_key: chex.PRNGKey,
     environment_from_dataset_fn: Callable[
-        [types.NeuroDataset, int],
+        [_DatasetT, int],
         Any,
     ],
-    trial_class: type[types.BanditTrial] = types.BanditTrial,
     init_agent_state: chex.ArrayTree | None = None,
     add_probs_and_state_to_scalars: bool = False,
     include_original_scalars: bool = False,
-) -> types.NeuroDataset:
+) -> types.BehavioralChoiceDataset:
   """Generates a crossfold validation dataset from two dataset folds."""
   subkey0, subkey1 = jax.random.split(rng_key, 2)
   scalar_names_to_add = (
@@ -881,11 +961,12 @@ def generate_crossfold_validation_dataset(
         n_sessions=n_sessions,
         rng_key=key,
         reward_attr_name='payout',
-        trial_class=trial_class,
         init_agent_state=init_agent_state,
         add_probs_and_state_to_scalars=add_probs_and_state_to_scalars,
         scalars_to_add=scalars,
         scalar_names_to_add=scalar_names_to_add,
+        agent_signature=getattr(ds, 'agent_signature', None),
+        task_type=ds.task_type,
     )
 
   synth_dataset_1 = _run_fold(dataset1, params_to_apply_to_dataset_1, subkey0)
@@ -894,19 +975,20 @@ def generate_crossfold_validation_dataset(
 
 
 def simulate_dataset(
-    dataset: types.NeuroDataset,
+    dataset: neuro_dataset.NeuroDataset,
     agent_fun: Callable[..., tuple[chex.Array, Any]],
     agent_params: chex.ArrayTree,
     *,
     seed: int = 0,
     include_original_scalars: bool = True,
     add_probs_and_state_to_scalars: bool = False,
-) -> types.NeuroDataset:
+) -> types.BehavioralChoiceDataset:
   """Simulates a synthetic dataset matched to the sessions of `dataset`.
 
   Args:
-    dataset: Reference `NeuroDataset` whose environment payouts, session
-      lengths, and forced choices are used to drive the simulation.
+    dataset: Reference dataset (`BehavioralChoiceDataset` or `NeuroDataset`)
+      whose environment payouts, session lengths, and forced choices are used
+      to drive the simulation.
     agent_fun: Choice prediction model callable.
     agent_params: Fitted parameter vector or PyTree for `agent_fun`.
     seed: Random seed for both environment payout sampling and agent rollouts.
@@ -916,7 +998,7 @@ def simulate_dataset(
       probabilities and agent states to `scalars`.
 
   Returns:
-    A simulated `NeuroDataset` with the same shape as `dataset`.
+    A simulated `BehavioralChoiceDataset` with the same shape as `dataset`.
   """
   env = environment_from_dataset(dataset, rng_seed=seed)
   n_sessions, n_trials = dataset.dictionary['choice'].shape
@@ -940,10 +1022,10 @@ def simulate_dataset(
       scalars_to_add=scalars_to_add,
       scalar_names_to_add=scalar_names_to_add,
       add_probs_and_state_to_scalars=add_probs_and_state_to_scalars,
-      agent_signature=dataset.agent_signature,
+      agent_signature=getattr(dataset, 'agent_signature', None),
       task_type=dataset.task_type,
   )
-  synth.has_subject_index = dataset.has_subject_index
+  synth.has_subject_index = bool(dataset.has_subject_index)
   for extra_key in ('congruent', 'baiting', 'subject_id'):
     if extra_key in dataset.dictionary and extra_key not in synth.dictionary:
       synth.dictionary[extra_key] = np.asarray(
