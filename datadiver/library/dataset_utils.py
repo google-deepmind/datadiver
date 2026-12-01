@@ -21,107 +21,22 @@ import json
 import pathlib
 from typing import Any
 
+from datadiver.library import choice_prediction_dataset
 from datadiver.library import jax_model_fitting
 from datadiver.library import types
 import jax
 import numpy as np
 
 
-def _insert_dummy_trial_at_start(
-    x: Any, dummy_val: int = -1, keep_shape: bool = True
-) -> np.ndarray:
-  """Inserts a dummy trial at the start of each session along axis 1."""
-  arr = np.asarray(x)
-  x_with_dummy = np.concatenate(
-      [dummy_val * np.ones_like(arr[:, :1]), arr], axis=1
-  )
-  if keep_shape:
-    x_with_dummy = x_with_dummy[:, :-1]
-  return x_with_dummy
-
-
-def format_data_for_next_choice_prediction(
-    data_dict: Mapping[str, Any],
-    input_fields: Sequence[str],
-    *,
-    input_fields_to_shift: Sequence[str] = (),
-    choice_field: str = 'choice',
-    add_previous_to_input_fields_name: bool = False,
-    dummy_first_trial: bool = False,
-    dummy_val: int = -1,
-) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-  """Formats session arrays into trial-aligned inputs and targets.
-
-  By default (`dummy_first_trial=False`), inputs from the previous trial are
-  sliced as `[:, :-1]`, whereas `next_choice`, `ignore`, and any current-trial
-  context fields in `input_fields_to_shift` (e.g. `novel_option`) are sliced as
-  `[:, 1:]`.
-
-  Args:
-    data_dict: Mapping of session arrays with shape `(n_sessions, n_trials,
-      ...)`. Must include `choice_field` and `'ignore'`.
-    input_fields: Names of fields to include in the returned `inputs` dict.
-    input_fields_to_shift: Subset of `input_fields` that represent current-trial
-      observations (`should_shift=False` in `ArgSpec`) and should be aligned
-      with `next_choice` (`[:, 1:]`).
-    choice_field: Key for the choice array in `data_dict`.
-    add_previous_to_input_fields_name: Whether to prefix previous-trial input
-      keys with `'previous_'`.
-    dummy_first_trial: If `True`, prepends `dummy_val` at trial 0 instead of
-      slicing off trial 0.
-    dummy_val: Padding value used when `dummy_first_trial=True`.
-
-  Returns:
-    A tuple `(inputs, targets)` of numpy arrays.
-  """
-  if choice_field in input_fields_to_shift:
-    raise ValueError(
-        f'{choice_field!r} must not be in input_fields_to_shift; predicting '
-        'current choice from current choice leaks the target.'
-    )
-
-  if dummy_first_trial:
-    keep_at_curr_trial = lambda x: _insert_dummy_trial_at_start(
-        x, dummy_val=dummy_val
-    )
-    shift_to_next_trial = np.asarray
-  else:
-    keep_at_curr_trial = lambda x: np.asarray(x)[:, :-1]
-    shift_to_next_trial = lambda x: np.asarray(x)[:, 1:]
-
-  unshifted_set = set(input_fields_to_shift)
-  inputs: dict[str, np.ndarray] = {}
-  for k in input_fields:
-    if k not in data_dict:
-      raise ValueError(f'Input field {k!r} not found in data_dict.')
-    if k in unshifted_set:
-      inputs[k] = shift_to_next_trial(data_dict[k])
-    else:
-      name = f'previous_{k}' if add_previous_to_input_fields_name else k
-      inputs[name] = keep_at_curr_trial(data_dict[k])
-
-  targets = {
-      'next_choice': shift_to_next_trial(data_dict[choice_field]),
-      'ignore': shift_to_next_trial(
-          ignore_matrix(data_dict, choice_field=choice_field)
-      ),
-  }
-  return inputs, targets
-
-
-def ignore_matrix(
-    dictionary: Mapping[str, Any], choice_field: str = 'choice'
-) -> np.ndarray:
-  """Returns boolean ignore mask `(n_sessions, n_trials)` for `dictionary`."""
-  if 'ignore' in dictionary:
-    return np.asarray(dictionary['ignore'], dtype=bool)
-  if 'padding' in dictionary:
-    ignore = np.asarray(dictionary['padding'], dtype=bool).copy()
-  else:
-    ignore = np.asarray(dictionary[choice_field]) == -1
-  if 'instructed' in dictionary:
-    ignore = ignore | (np.asarray(dictionary['instructed']).astype(int) >= 1)
-  return ignore
+# Temporary placement; moved to the private helpers section when dataset_utils
+# is reorganized in the next change.
+_insert_dummy_trial_at_start = (
+    choice_prediction_dataset._insert_dummy_trial_at_start  # pylint: disable=protected-access
+)
+ignore_matrix = choice_prediction_dataset.ignore_matrix
+format_data_for_next_choice_prediction = (
+    choice_prediction_dataset.format_data_for_next_choice_prediction
+)
 
 
 def padding_matrix(dictionary: Mapping[str, Any]) -> np.ndarray | None:
@@ -137,6 +52,9 @@ def padding_matrix(dictionary: Mapping[str, Any]) -> np.ndarray | None:
   return None
 
 
+# Temporary helper; moved to the backward-compatibility section in the
+# dataset_utils reorganization change and removed once callers switch to
+# PADDING_VALUES directly.
 def get_pad_value(key: str) -> Any:
   """Returns the default padding value for a dictionary key."""
   return types.PADDING_VALUES.get(key, -1)
@@ -301,6 +219,9 @@ def zipper_merge_datasets(
   )
 
 
+# Temporary legacy helper; moved to the backward-compatibility section in the
+# dataset_utils reorganization change and removed once callers migrate off
+# NeuroSession.
 def build_sessions_from_dictionary(
     dictionary: Mapping[str, Any],
     task_type: types.TaskType | None = None,
@@ -426,6 +347,9 @@ def build_sessions_from_dictionary(
   return sessions
 
 
+# Temporary legacy factory; moved to the backward-compatibility section in the
+# dataset_utils reorganization change and removed once callers migrate to
+# BehavioralChoiceDataset.from_dictionary.
 def dataset_from_dictionary(
     dictionary: Mapping[str, Any],
     agent_signature: Sequence[types.ArgSpec] | None = None,
@@ -477,6 +401,8 @@ def dataset_from_dictionary(
   )
 
 
+# Temporary placement; the four private JSON helpers below are moved to the
+# private helpers section when dataset_utils is reorganized in the next change.
 def _array_to_json_serializable(arr: np.ndarray) -> Any:
   """Converts a numpy array to nested lists, replacing NaN/Inf with None."""
   if np.issubdtype(arr.dtype, np.floating):

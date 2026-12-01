@@ -19,6 +19,7 @@ from datadiver.library import code_metrics
 from datadiver.library import dataset_utils
 from datadiver.library import diagnostics
 from datadiver.library import jax_model_fitting
+from datadiver.library import neuro_dataset
 from datadiver.library import synthetic_data
 from datadiver.library import types
 
@@ -28,6 +29,7 @@ __all__ = [
     "dataset_utils",
     "diagnostics",
     "jax_model_fitting",
+    "neuro_dataset",
     "synthetic_data",
     "types",
 ]

@@ -156,6 +156,44 @@ class ChoicePredictionDatasetTest(parameterized.TestCase):
     self.assertEqual(d0.next_choice.shape[0], 1)
     self.assertEqual(d1.next_choice.shape[0], 1)
 
+  def test_ignore_matrix_combines_negative_choices_and_masks(self):
+    dictionary = {
+        "choice": np.array([[0, 1, -1, 0]]),
+        "padding": np.array([[False, False, True, False]]),
+        "instructed": np.array([[0, 1, 0, 0]]),
+    }
+    mask = choice_prediction_dataset.ignore_matrix(dictionary)
+    np.testing.assert_array_equal(
+        mask, np.array([[False, True, True, False]])
+    )
+
+  def test_format_data_for_next_choice_prediction(self):
+    data_dict = {
+        "choice": np.array([[1, 0, 1]]),
+        "reward": np.array([[1, 1, 0]]),
+        "novel_option": np.array([[0, 1, 0]]),
+        "ignore": np.array([[False, False, False]]),
+    }
+    inputs, targets = (
+        choice_prediction_dataset.format_data_for_next_choice_prediction(
+            data_dict,
+            input_fields=["choice", "reward", "novel_option"],
+            input_fields_to_shift=["novel_option"],
+            dummy_first_trial=False,
+        )
+    )
+    np.testing.assert_array_equal(inputs["choice"], [[1, 0]])
+    np.testing.assert_array_equal(inputs["novel_option"], [[1, 0]])
+    np.testing.assert_array_equal(targets["next_choice"], [[0, 1]])
+    np.testing.assert_array_equal(targets["ignore"], [[False, False]])
+
+    with self.assertRaisesRegex(ValueError, "leaks the target"):
+      choice_prediction_dataset.format_data_for_next_choice_prediction(
+          data_dict,
+          input_fields=["choice"],
+          input_fields_to_shift=["choice"],
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

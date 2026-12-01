@@ -14,46 +14,29 @@
 
 """Core dataset containers and argument specifications for datadiver."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 import dataclasses
-from typing import Any, Literal, Self, cast, get_args
+from typing import Any, Self
 
 from datadiver.library import jax_model_fitting
+from datadiver.library import neuro_dataset
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 
-DataDict = dict[str, Any]
-
-# Task families with dedicated environments, plotters, and regressions.
-TaskType = Literal['two_armed_bandit', 'novelty_bandit', 'twostep']
-
-
-def to_task_type(value: object) -> TaskType:
-  """Validates an untyped value (e.g. loaded from JSON) as a `TaskType`."""
-  if value not in get_args(TaskType):
-    raise ValueError(
-        f'Unknown task_type {value!r}; expected one of {get_args(TaskType)}.'
-    )
-  return cast(TaskType, value)
-
-PADDING_VALUES: dict[str, Any] = {
-    'choice': -1,
-    'reward': -1,
-    'outcome': -1,
-    'novel_option': -1,
-    'instructed': False,
-    'is_novel': -1,
-    'state': -1,
-    'subject_id': -1,
-    'ignore': True,
-    'padding': True,
-    'scalars': -1.0,
-    'payouts': -1,
-}
+DataDict = neuro_dataset.DataDict
+TaskType = neuro_dataset.TaskType
+to_task_type = neuro_dataset.to_task_type
+PADDING_VALUES = neuro_dataset.PADDING_VALUES
+ArgSpec = neuro_dataset.ArgSpec
+DEFAULT_AGENT_SIGNATURE = neuro_dataset.DEFAULT_AGENT_SIGNATURE
+BehavioralChoiceDataset = neuro_dataset.BehavioralChoiceDataset
 
 
+# Temporary legacy trial dataclasses kept while callers migrate to array-backed
+# NeuroDataset and BehavioralChoiceDataset; removed once caller migration
+# completes.
 @dataclasses.dataclass
 class NeuroTimestep:
   """Base class for a single behavioural trial."""
@@ -93,6 +76,9 @@ class TwoStepTrial(BanditTrial):
   outcome: int = 0
 
 
+# Temporary legacy session container (and get_trial_types) kept during caller
+# migration; removed once callers switch to NeuroDataset and
+# BehavioralChoiceDataset.
 @dataclasses.dataclass
 class NeuroSession:
   """A single behavioural session consisting of a sequence of trials."""
@@ -107,57 +93,9 @@ class NeuroSession:
     return list(self.trials[0].__dataclass_fields__.keys())
 
 
-@dataclasses.dataclass(frozen=True)
-class ArgSpec:
-  """Specification for one per-trial input argument to an agent function.
-
-  Attributes:
-    name: Keyword argument name passed to the model callable.
-    dtype: Either `'int'` or `'float'`.
-    n_values: Cardinality for discrete `'int'` inputs, or `None` for continuous.
-    should_shift: If `True`, the model receives the value from trial `t - 1`
-      when predicting trial `t` (e.g. `choice`, `reward`, `outcome`). If
-      `False`, the model receives the value from trial `t` (e.g.
-      `novel_option`).
-  """
-
-  name: str
-  dtype: str = 'int'
-  n_values: int | None = None
-  should_shift: bool = True
-
-  def __post_init__(self):
-    if self.n_values is not None and self.dtype != 'int':
-      raise ValueError('n_values is only supported for integer arguments.')
-
-  def to_dict(self) -> dict[str, Any]:
-    """Serializes this argument specification to a JSON-compatible dict."""
-    return {
-        'name': self.name,
-        'dtype': self.dtype,
-        'n_values': self.n_values,
-        'should_shift': self.should_shift,
-    }
-
-  @classmethod
-  def from_dict(cls, data: Mapping[str, Any]) -> Self:
-    """Deserializes an `ArgSpec` from a mapping."""
-    return cls(
-        name=str(data['name']),
-        dtype=str(data.get('dtype', 'int')),
-        n_values=(
-            int(data['n_values']) if data.get('n_values') is not None else None
-        ),
-        should_shift=bool(data.get('should_shift', True)),
-    )
-
-
-DEFAULT_AGENT_SIGNATURE: tuple[ArgSpec, ...] = (
-    ArgSpec(name='choice', dtype='int', n_values=2, should_shift=True),
-    ArgSpec(name='reward', dtype='int', n_values=2, should_shift=True),
-)
-
-
+# Temporary legacy session-backed NeuroDataset kept in types.py while callers
+# migrate to neuro_dataset.NeuroDataset and BehavioralChoiceDataset; removed
+# once caller migration completes.
 @dataclasses.dataclass
 class NeuroDataset:
   """Container for a behavioural dataset (single subject or multi-subject).
@@ -355,5 +293,7 @@ class NeuroDataset:
     )
 
 
-# Alias for external callers and documentation.
+# Temporary legacy alias kept alongside types.NeuroDataset during caller
+# migration; removed once callers migrate to neuro_dataset.NeuroDataset and
+# BehavioralChoiceDataset.
 ExperimentDataset = NeuroDataset
