@@ -25,8 +25,9 @@ from datadiver.library import types
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy import optimize
+from scipy import special
 import seaborn as sns
-from statsmodels.discrete import conditional_models
 import statsmodels.formula.api as smf
 
 
@@ -871,78 +872,131 @@ def plot_logistic_trial_history_regression(
   return coefs
 
 
-def _get_conditional_logit_regressor_dataframe(
+def _build_conditional_logit_design(
     dataset_dict: Mapping[str, Any],
     n_trials_back: int,
     n_choices: int,
     use_novel_option: bool = False,
-    mask_novel_option: bool = False,
-    fill_value: float = np.nan,
-) -> pd.DataFrame:
-  """Builds a long-format DataFrame for conditional logit lagged regression."""
+) -> tuple[np.ndarray, np.ndarray]:
+  """Builds vectorized `(features, chosen)` arrays for conditional logit.
+
+  Args:
+    dataset_dict: Feature dictionary with `choice`, `reward`, and optional
+      `ignore`/`padding` and `novel_option` arrays of shape `(n_sessions,
+      n_trials)`.
+    n_trials_back: Number of past trial lags (`1..n_trials_back`) to include.
+    n_choices: Number of discrete options available on each trial.
+    use_novel_option: Whether to include `novel_option` lag regressors
+      (`0..n_trials_back`).
+
+  Returns:
+    Tuple `(features, chosen)` where `features` has shape `(n_valid_trials,
+    n_choices, n_features)` ordered as `[choice_lag1..k, reward_lag1..k,
+    (novel_option_lag0..k)]`, and `chosen` has shape `(n_valid_trials,
+    n_choices)` with `1.0` on the chosen arm.
+
+  Raises:
+    KeyError: If `use_novel_option` is True and `'novel_option'` is missing.
+  """
   ignore = _get_ignore(dataset_dict)
   choices = np.asarray(dataset_dict['choice'])
-  rewards = np.asarray(dataset_dict['reward'])
-  all_dfs = []
-  keys = ['choice', 'reward', 'ignore']
+  rewards = np.asarray(dataset_dict['reward'], dtype=np.float64)
+  n_sessions, n_trials = rewards.shape
+  if n_trials <= n_trials_back:
+    return (
+        np.empty((0, n_choices, 0), dtype=np.float64),
+        np.empty((0, n_choices), dtype=np.float64),
+    )
+
   if use_novel_option:
     if 'novel_option' not in dataset_dict:
       raise KeyError('novel_option is required when use_novel_option=True.')
-    keys.append('novel_option')
+    novel_option = np.asarray(dataset_dict['novel_option'])
+  else:
+    novel_option = None
 
-  skip_lag_0 = {'choice', 'reward'}
   valid_rewards = rewards[~ignore]
   grand_mean_reward = (
       float(np.mean(valid_rewards)) if valid_rewards.size > 0 else 0.0
   )
+  relative_reward = rewards - grand_mean_reward
 
-  for sess_i in range(rewards.shape[0]):
-    base_data: dict[str, Any] = {
-        'choice': choices[sess_i],
-        'reward': rewards[sess_i],
-        'ignore': ignore[sess_i],
-    }
-    if use_novel_option:
-      base_data['novel_option'] = np.asarray(
-          dataset_dict['novel_option'][sess_i]
-      )
-    df = pd.DataFrame(base_data)
-    df['trial'] = np.arange(len(df), dtype=int)
-    df['session'] = sess_i
-    df['session_trial'] = sess_i * rewards.shape[1] + np.arange(
-        len(df), dtype=int
+  # Per-alternative indicators of shape (n_sessions, n_trials, n_choices).
+  arms = np.arange(n_choices)[None, None, :]
+  choice_ind = (choices[:, :, None] == arms).astype(np.float64)
+  chosen_sign = 2.0 * choice_ind - 1.0
+  reward_feat = chosen_sign * relative_reward[:, :, None]
+
+  # Slice lagged features for target trials t in [n_trials_back, n_trials).
+  # Each block has shape (n_sessions, n_target, n_choices).
+  n_target = n_trials - n_trials_back
+  feature_blocks: list[np.ndarray] = [
+      choice_ind[:, n_trials_back - lag : n_trials - lag, :]
+      for lag in range(1, n_trials_back + 1)
+  ]
+  feature_blocks.extend(
+      reward_feat[:, n_trials_back - lag : n_trials - lag, :]
+      for lag in range(1, n_trials_back + 1)
+  )
+  if novel_option is not None:
+    novel_ind = (novel_option[:, :, None] == arms).astype(np.float64)
+    feature_blocks.extend(
+        novel_ind[:, n_trials_back - lag : n_trials - lag, :]
+        for lag in range(0, n_trials_back + 1)
     )
 
-    for choice_j in range(n_choices):
-      choice_df = df.copy()
-      chosen_sign = 2 * ((df['choice'] == choice_j).astype(float) - 0.5)
-      relative_reward = df['reward'] - grand_mean_reward
-      choice_df['choice'] = (df['choice'] == choice_j).astype(int)
-      choice_df['reward'] = chosen_sign * relative_reward
-      choice_df['choice_id'] = choice_j
-      if use_novel_option:
-        choice_df['novel_option'] = (df['novel_option'] == choice_j).astype(int)
+  # Stack into (n_sessions * n_target, n_choices, n_features).
+  features = np.stack(feature_blocks, axis=-1).reshape(
+      n_sessions * n_target, n_choices, -1
+  )
+  chosen = choice_ind[:, n_trials_back:, :].reshape(
+      n_sessions * n_target, n_choices
+  )
+  target_ignore = ignore[:, n_trials_back:].reshape(n_sessions * n_target)
 
-      mask_on_past_lags = np.zeros(len(df), dtype=bool)
-      for lag in range(0, n_trials_back + 1):
-        for k in keys:
-          if (lag == 0 and k in skip_lag_0) or k == 'ignore':
-            continue
-          col = f'{k}_lag{lag}'
-          choice_df[col] = choice_df[k].shift(lag, fill_value=fill_value)
-          choice_df[col] *= 1 - mask_on_past_lags.astype(int)
+  finite_mask = np.all(np.isfinite(features), axis=(1, 2))
+  has_valid_choice = np.sum(chosen, axis=1) == 1
+  keep = ~target_ignore & finite_mask & has_valid_choice
+  return features[keep], chosen[keep]
 
-        if use_novel_option and mask_novel_option:
-          mask_on_past_lags = np.logical_or(
-              mask_on_past_lags,
-              np.asarray(choice_df[f'novel_option_lag{lag}'], dtype=bool),
-          )
-      all_dfs.append(choice_df)
 
-  combined_df = pd.concat(all_dfs, ignore_index=True)
-  combined_df.dropna(inplace=True)
-  combined_df = combined_df[~combined_df['ignore']]
-  return combined_df.reset_index(drop=True)
+def _fit_conditional_logit(
+    features: np.ndarray, chosen: np.ndarray
+) -> np.ndarray:
+  """Fits McFadden conditional logit MLE via BFGS with analytic gradients.
+
+  Args:
+    features: Per-alternative design tensor of shape `(n_trials, n_choices,
+      n_features)`.
+    chosen: Binary chosen-arm indicator of shape `(n_trials, n_choices)`.
+
+  Returns:
+    Fitted coefficient vector of shape `(n_features,)`.
+
+  Raises:
+    ValueError: If `features` contains zero valid trials.
+  """
+  n_trials, _, n_features = features.shape
+  if n_trials == 0:
+    raise ValueError('No valid trials available for conditional logit fit.')
+
+  def _mean_nll_and_grad(beta: np.ndarray) -> tuple[float, np.ndarray]:
+    # Utility u[t, c] = features[t, c] @ beta, shape (n_trials, n_choices).
+    utilities = np.einsum('tck,k->tc', features, beta)
+    log_probs = utilities - special.logsumexp(utilities, axis=1, keepdims=True)
+    mean_nll = -float(np.sum(chosen * log_probs)) / n_trials
+    probs = np.exp(log_probs)
+    grad = np.einsum('tc,tck->k', probs - chosen, features) / n_trials
+    return mean_nll, grad
+
+  result = optimize.minimize(
+      _mean_nll_and_grad,
+      x0=np.zeros(n_features, dtype=np.float64),
+      method='BFGS',
+      jac=True,
+      options={'gtol': 1e-8},
+  )
+  return result.x
 
 
 def get_conditional_logit_lagged_regression_coefs(
@@ -964,47 +1018,20 @@ def get_conditional_logit_lagged_regression_coefs(
     `'novel_option'` to lists of fitted lag coefficients.
   """
   dataset_dict = _extract_dictionary(data_or_dict)
-  df = _get_conditional_logit_regressor_dataframe(
+  features, chosen = _build_conditional_logit_design(
       dataset_dict,
       n_trials_back=n_trials_back,
       n_choices=n_choices,
       use_novel_option=use_novel_option,
   )
-  formula_rhs = [
-      ' + '.join([f'choice_lag{lag}' for lag in range(1, n_trials_back + 1)]),
-      ' + '.join([f'reward_lag{lag}' for lag in range(1, n_trials_back + 1)]),
-  ]
-  if use_novel_option:
-    formula_rhs.append(
-        ' + '.join(
-            [f'novel_option_lag{lag}' for lag in range(n_trials_back + 1)]
-        )
-    )
-  formula = 'choice ~ 0 + ' + ' + '.join(formula_rhs)
-  params = (
-      conditional_models.ConditionalLogit.from_formula(
-          formula=formula,
-          data=df,
-          groups='session_trial',
-      )
-      .fit(disp=False)
-      .params
-  )
+  beta = _fit_conditional_logit(features, chosen)
+
   out = {
-      'choice': [
-          float(params[f'choice_lag{lag}'])
-          for lag in range(1, n_trials_back + 1)
-      ],
-      'reward': [
-          float(params[f'reward_lag{lag}'])
-          for lag in range(1, n_trials_back + 1)
-      ],
+      'choice': [float(x) for x in beta[:n_trials_back]],
+      'reward': [float(x) for x in beta[n_trials_back : 2 * n_trials_back]],
   }
   if use_novel_option:
-    out['novel_option'] = [
-        float(params[f'novel_option_lag{lag}'])
-        for lag in range(n_trials_back + 1)
-    ]
+    out['novel_option'] = [float(x) for x in beta[2 * n_trials_back :]]
   return out
 
 

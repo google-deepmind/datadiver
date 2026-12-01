@@ -112,6 +112,47 @@ class DiagnosticsTest(parameterized.TestCase):
     self.assertLen(coefs['choice'], 2)
     self.assertLen(coefs['novel_option'], 3)  # lags 0, 1, 2
 
+  def test_conditional_logit_recovers_known_preferences(self):
+    # Generate 3-arm bandit trials where the agent strongly repeats rewarded
+    # choices and seeks novel options, plus padded trailing trials.
+    rng = np.random.default_rng(7)
+    n_sessions, n_trials = 10, 80
+    choices = np.zeros((n_sessions, n_trials), dtype=int)
+    rewards = rng.integers(0, 2, size=(n_sessions, n_trials))
+    novel = np.full((n_sessions, n_trials), -1, dtype=int)
+    for s in range(n_sessions):
+      for t in range(1, n_trials):
+        if rng.random() < 0.15:
+          novel[s, t] = int(rng.integers(0, 3))
+        logits = np.zeros(3)
+        logits[choices[s, t - 1]] += 0.6 + (1.2 if rewards[s, t - 1] else -1.2)
+        if novel[s, t] >= 0:
+          logits[novel[s, t]] += 1.5
+        probs = np.exp(logits - np.max(logits))
+        probs /= probs.sum()
+        choices[s, t] = int(rng.choice(3, p=probs))
+    padding = np.zeros((n_sessions, n_trials), dtype=bool)
+    padding[:, -5:] = True
+    choices[padding] = -1
+    rewards[padding] = -1
+
+    coefs = diagnostics.get_conditional_logit_lagged_regression_coefs(
+        {
+            'choice': choices,
+            'reward': rewards,
+            'novel_option': novel,
+            'padding': padding,
+            'ignore': padding.copy(),
+        },
+        n_trials_back=2,
+        n_choices=3,
+        use_novel_option=True,
+    )
+    self.assertGreater(coefs['choice'][0], 0.3)
+    self.assertGreater(coefs['reward'][0], 0.8)
+    self.assertGreater(coefs['novel_option'][0], 1.0)
+    self.assertLess(abs(coefs['choice'][1]), 0.35)
+
   def test_twostep_session_and_regression(self):
     rng = np.random.RandomState(2)
     n_sessions, n_trials = 8, 50
