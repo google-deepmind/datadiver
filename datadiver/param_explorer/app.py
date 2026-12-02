@@ -33,6 +33,33 @@ import ipywidgets as widgets
 import pandas as pd
 
 
+def _extract_uploaded_py_file(upload_value: Any) -> tuple[str, bytes] | None:
+  """Extracts `(safe_filename, content_bytes)` from an ipywidgets FileUpload.
+
+  Supports both ipywidgets 7 (`dict` keyed by filename) and ipywidgets 8
+  (`tuple`/`list` of file info dicts).
+
+  Args:
+    upload_value: Current `value` trait of an `ipywidgets.FileUpload` widget.
+
+  Returns:
+    `(filename, bytes)` for the uploaded file, or `None` if empty.
+  """
+  if not upload_value:
+    return None
+  if isinstance(upload_value, dict):
+    raw_name, info = next(iter(upload_value.items()))
+    meta = info.get('metadata', {}) if isinstance(info, dict) else {}
+    filename = meta.get('name') or raw_name
+    content = info['content']
+  else:
+    info = upload_value[0]
+    filename = info['name']
+    content = info['content']
+  safe_name = pathlib.Path(str(filename)).name
+  return safe_name, bytes(content)
+
+
 class ExplorerSession:
   """State shared across cells in a parameter explorer notebook.
 
@@ -69,6 +96,7 @@ class ExplorerSession:
 
     self._program_dd: widgets.Dropdown | None = None
     self._model_file_input: widgets.Text | None = None
+    self._upload_btn: widgets.FileUpload | None = None
     self._refresh_view: Callable[[str | None], None] | None = None
     self._suspend_program_events = False
 
@@ -193,6 +221,14 @@ class ExplorerSession:
         tooltip='Reload the .py model file (including any custom models added)',
         layout=widgets.Layout(width='170px'),
     )
+    upload_btn = widgets.FileUpload(
+        accept='.py',
+        multiple=False,
+        description='Upload .py',
+        tooltip='Upload a local .py model file from your computer',
+        layout=widgets.Layout(width='140px'),
+    )
+    self._upload_btn = upload_btn
     status_label = widgets.HTML('')
 
     dataset_heading = widgets.HTML(
@@ -231,13 +267,46 @@ class ExplorerSession:
             f'Reload failed: {html.escape(str(e))}</span>'
         )
 
+    def on_file_uploaded(change):
+      extracted = _extract_uploaded_py_file(change.get('new'))
+      if extracted is None:
+        return
+      safe_name, raw_bytes = extracted
+      try:
+        target_dir = (
+            pathlib.Path(self.model_py_path).parent
+            if self.model_py_path
+            else pathlib.Path.cwd()
+        )
+        dest_path = target_dir / safe_name
+        dest_path.write_bytes(raw_bytes)
+        model_file_input.value = str(dest_path)
+        self.reload_model_file(dest_path)
+        status_label.value = (
+            '<span style="color: #006837; margin-left: 8px;">'
+            f'Uploaded &amp; loaded {len(self.model_module.programs)} model(s)'
+            f' from <code>{html.escape(safe_name)}</code>.'
+            '</span>'
+        )
+      except Exception as e:  # pylint: disable=broad-except
+        status_label.value = (
+            '<span style="color: #a50026; margin-left: 8px;">'
+            f'Upload failed: {html.escape(str(e))}</span>'
+        )
+      finally:
+        if isinstance(upload_btn.value, dict):
+          upload_btn.value.clear()
+        else:
+          setattr(upload_btn, 'value', ())
+
     reload_btn.on_click(on_reload_clicked)
+    upload_btn.observe(on_file_uploaded, names='value')
     program_dd.observe(on_program_changed, names='value')
 
     header_rows: list[widgets.Widget] = []
     if getattr(self, 'model_py_path', None):
       header_rows.append(
-          widgets.HBox([model_file_input, reload_btn, status_label])
+          widgets.HBox([model_file_input, reload_btn, upload_btn, status_label])
       )
     header_rows.extend([
         widgets.HBox([dataset_heading, program_dd]),
