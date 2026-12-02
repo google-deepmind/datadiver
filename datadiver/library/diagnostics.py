@@ -855,6 +855,7 @@ def plot_logistic_trial_history_regression(
   ax.plot(
       lags,
       coefs['reward'],
+      color='C0',
       linestyle=linestyle,
       marker='o',
       label=f'{label_prefix}Reward-Seeking',
@@ -862,6 +863,7 @@ def plot_logistic_trial_history_regression(
   ax.plot(
       lags,
       coefs['choice'],
+      color='C1',
       linestyle=linestyle,
       marker='s',
       label=f'{label_prefix}Choice Perseveration',
@@ -1070,6 +1072,7 @@ def plot_conditional_logit_trial_history_regression(
   ax.plot(
       lags,
       coefs['reward'],
+      color='C0',
       linestyle=linestyle,
       marker='o',
       label=f'{label_prefix}Reward',
@@ -1077,6 +1080,7 @@ def plot_conditional_logit_trial_history_regression(
   ax.plot(
       lags,
       coefs['choice'],
+      color='C1',
       linestyle=linestyle,
       marker='s',
       label=f'{label_prefix}Choice',
@@ -1086,6 +1090,7 @@ def plot_conditional_logit_trial_history_regression(
     ax.plot(
         novel_lags,
         coefs['novel_option'],
+        color='C2',
         linestyle=linestyle,
         marker='^',
         label=f'{label_prefix}Novel Option',
@@ -1222,10 +1227,11 @@ def plot_twostep_trial_history_regression(
       'ur': 'Rare + Rewarded',
       'uo': 'Rare + Omission',
   }
-  for cond, label in labels.items():
+  for i, (cond, label) in enumerate(labels.items()):
     ax.plot(
         lags,
         coefs[cond],
+        color=f'C{i}',
         linestyle=linestyle,
         marker='o',
         label=f'{label_prefix}{label}',
