@@ -784,7 +784,7 @@ def _get_logistic_regressor_dataframe(
     session_dfs.append(df)
 
   combined_df = pd.concat(session_dfs, ignore_index=True)
-  combined_df.dropna(inplace=True)
+  combined_df = combined_df.dropna()
   combined_df = combined_df[~combined_df['ignore']]
   return combined_df.reset_index(drop=True)
 
@@ -1154,7 +1154,7 @@ def _get_twostep_regressor_dataframe(
     all_dfs.append(df)
 
   combined_df = pd.concat(all_dfs, ignore_index=True)
-  combined_df.dropna(inplace=True)
+  combined_df = combined_df.dropna()
   combined_df = combined_df[~combined_df['ignore']]
   return combined_df.reset_index(drop=True)
 
