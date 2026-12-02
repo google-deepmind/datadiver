@@ -225,6 +225,81 @@ class DiagnosticsTest(parameterized.TestCase):
     np.testing.assert_array_equal(merged_dict['subject_id'], [0, 0, 1])
     np.testing.assert_array_equal(merged_choices[:2, 3:], -1)
 
+  def test_plot_session_scalars_to_plot(self):
+    scalar_names = [
+        'choice_prob_0',
+        'choice_prob_1',
+        'agent_state_0',
+        'agent_state_1',
+        'payout_0',
+        'payout_1',
+    ]
+    data_dict = {
+        'choice': np.array([[0, 1, 0, 1, 1]], dtype=int),
+        'reward': np.array([[1, 0, 1, 1, 0]], dtype=int),
+        'scalars': np.linspace(0.1, 0.9, 5 * 6).reshape(1, 5, 6),
+        'scalar_names': scalar_names,
+    }
+    for preset, expected in [
+        ('latents', ['agent_state_0', 'agent_state_1']),
+        ('choice_probs', ['choice_prob_0', 'choice_prob_1']),
+        ('payouts', ['payout_0', 'payout_1']),
+        (['agent_state_1', 'payout_0'], ['agent_state_1', 'payout_0']),
+    ]:
+      fig, ax = plt.subplots()
+      diagnostics.plot_session(
+          data_dict,
+          task_type='two_armed_bandit',
+          ax=ax,
+          scalars_to_plot=preset,
+          show_legend=True,
+      )
+      legend_labels = [t.get_text() for t in ax.get_legend().get_texts()]
+      self.assertEqual(legend_labels, expected)
+      plt.close(fig)
+
+    with self.assertRaisesRegex(ValueError, 'Unknown scalars_to_plot'):
+      diagnostics.plot_session(
+          data_dict,
+          task_type='two_armed_bandit',
+          scalars_to_plot='invalid',  # pyrefly: ignore[bad-argument-type]
+      )
+    with self.assertRaisesRegex(ValueError, 'not found'):
+      diagnostics.plot_session(
+          data_dict,
+          task_type='two_armed_bandit',
+          scalars_to_plot=['missing_trace'],
+      )
+
+  def test_plot_session_twostep_scalars_to_plot(self):
+    twostep_dict = {
+        'choice': np.array([[0, 1, 0, 1, 1]], dtype=int),
+        'reward': np.array([[1, 0, 1, 1, 0]], dtype=int),
+        'outcome': np.array([[0, 1, 0, 1, 0]], dtype=int),
+        'scalars': np.linspace(0.1, 0.9, 5 * 4).reshape(1, 5, 4),
+        'scalar_names': [
+            'trans_common',
+            'reward_prob0',
+            'reward_prob1',
+            'agent_state_0',
+        ],
+    }
+    for preset, expected in [
+        ('payouts', ['reward_prob0', 'reward_prob1']),
+        (['agent_state_0', 'reward_prob0'], ['agent_state_0', 'reward_prob0']),
+    ]:
+      fig, ax = plt.subplots()
+      diagnostics.plot_session(
+          twostep_dict,
+          task_type='twostep',
+          ax=ax,
+          scalars_to_plot=preset,
+          show_legend=True,
+      )
+      legend_labels = [t.get_text() for t in ax.get_legend().get_texts()]
+      self.assertEqual(legend_labels, expected)
+      plt.close(fig)
+
 
 if __name__ == '__main__':
   absltest.main()

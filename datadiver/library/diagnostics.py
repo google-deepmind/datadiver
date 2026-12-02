@@ -381,15 +381,19 @@ def plot_twostep_sessdata(
   else:
     scalar_names = [str(s) for s in data_dict['scalar_names']]
     raw_scalars = np.asarray(data_dict['scalars'][sess_i])[~padding]
-    if len(scalar_names) > 1 and scalar_names[1].startswith('reward_prob'):
-      scalars = raw_scalars[:, 1:]
-      scalar_names = scalar_names[1:]
+    if scalar_names and scalar_names[0].startswith('reward_prob'):
+      scalars = raw_scalars[:, :2]
+      scalar_names = scalar_names[:2]
       scalar_colors: Sequence[Any] = [LEFT_COLOR2, RIGHT_COLOR2]
       ymin, ymax = 0.0, 1.0
       ylabel = 'Reward\nProbability'
-    elif scalar_names and scalar_names[0].startswith('reward_prob'):
-      scalars = raw_scalars[:, :2]
-      scalar_names = scalar_names[:2]
+    elif (
+        len(scalar_names) > 1
+        and scalar_names[0] == 'trans_common'
+        and scalar_names[1].startswith('reward_prob')
+    ):
+      scalars = raw_scalars[:, 1:]
+      scalar_names = scalar_names[1:]
       scalar_colors = [LEFT_COLOR2, RIGHT_COLOR2]
       ymin, ymax = 0.0, 1.0
       ylabel = 'Reward\nProbability'
@@ -611,12 +615,66 @@ def plot_novelty_bandit_sessdata(
   return ax
 
 
+_SCALAR_GROUP_PREFIXES: Mapping[str, tuple[str, ...]] = {
+    'latents': ('agent_state_',),
+    'choice_probs': ('choice_prob_',),
+    'payouts': ('payout_', 'reward_prob'),
+}
+
+
+def _filter_session_scalars(
+    data_dict: Mapping[str, Any],
+    scalars_to_plot: (
+        Literal['all', 'latents', 'choice_probs', 'payouts']
+        | Sequence[str]
+        | None
+    ),
+) -> Mapping[str, Any]:
+  """Filters `scalars` and `scalar_names` in `data_dict` for `plot_session`."""
+  if scalars_to_plot is None or scalars_to_plot == 'all':
+    return data_dict
+  if 'scalars' not in data_dict or 'scalar_names' not in data_dict:
+    return data_dict
+
+  scalar_names = [str(s) for s in data_dict['scalar_names']]
+  if isinstance(scalars_to_plot, str):
+    if scalars_to_plot not in _SCALAR_GROUP_PREFIXES:
+      valid = ('all', *_SCALAR_GROUP_PREFIXES)
+      raise ValueError(
+          f'Unknown scalars_to_plot preset {scalars_to_plot!r}; expected one'
+          f' of {valid} or a sequence of scalar names.'
+      )
+    prefixes = _SCALAR_GROUP_PREFIXES[scalars_to_plot]
+    indices = [
+        i for i, name in enumerate(scalar_names) if name.startswith(prefixes)
+    ]
+  else:
+    name_to_idx = {name: i for i, name in enumerate(scalar_names)}
+    missing = [name for name in scalars_to_plot if name not in name_to_idx]
+    if missing:
+      raise ValueError(
+          f'Requested scalar_names {missing} not found in available'
+          f' scalar_names {scalar_names}.'
+      )
+    indices = [name_to_idx[name] for name in scalars_to_plot]
+
+  filtered = dict(data_dict)
+  filtered['scalars'] = np.asarray(data_dict['scalars'])[..., indices]
+  filtered['scalar_names'] = [scalar_names[i] for i in indices]
+  return filtered
+
+
 def plot_session(
     data_or_dict: neuro_dataset.NeuroDataset | Mapping[str, Any],
     sess_i: int = 0,
     *,
     task_type: types.TaskType | None = None,
     ax: plt.Axes | None = None,
+    scalars_to_plot: (
+        Literal['all', 'latents', 'choice_probs', 'payouts']
+        | Sequence[str]
+        | None
+    ) = 'all',
     **kwargs: Any,
 ) -> plt.Axes:
   """Dispatches session plotting based on explicit `task_type`.
@@ -627,15 +685,22 @@ def plot_session(
     task_type: Task family. Defaults to `data_or_dict.task_type` when
       `data_or_dict` is a `NeuroDataset`.
     ax: Optional matplotlib `Axes` to draw on. If `None`, creates a new figure.
+    scalars_to_plot: Which scalar traces to plot when `scalars`/`scalar_names`
+      are present: `'all'` (default), `'latents'` (`agent_state_*`),
+      `'choice_probs'` (`choice_prob_*`), `'payouts'` (`payout_*` or
+      `reward_prob*`), or an explicit sequence of scalar names.
     **kwargs: Extra keyword arguments forwarded to the task-specific plotter.
 
   Returns:
     The matplotlib `Axes` containing the session plot.
 
   Raises:
-    ValueError: If `task_type` is missing or not a `types.TaskType`.
+    ValueError: If `task_type` is missing/invalid or `scalars_to_plot` names an
+      unknown preset or scalar trace.
   """
-  data_dict = _extract_dictionary(data_or_dict)
+  data_dict = _filter_session_scalars(
+      _extract_dictionary(data_or_dict), scalars_to_plot
+  )
   resolved_type = task_type or getattr(data_or_dict, 'task_type', None)
 
   if resolved_type == 'twostep':
