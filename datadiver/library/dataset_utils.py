@@ -19,6 +19,7 @@ import dataclasses
 import itertools
 import json
 import pathlib
+import time
 from typing import Any, Literal, TypeVar, cast
 
 from datadiver.library import choice_prediction_dataset
@@ -300,10 +301,28 @@ def fit_dataset_subjects(
     n_params: int = 10,
     subject_ids: Sequence[int] | None = None,
     seed: int = 0,
-    verbose: bool = False,
+    verbose: bool = True,
     **fit_kwargs: Any,
 ) -> dict[str, Any]:
-  """Fits an agent function per subject across sessions."""
+  """Fits an agent function per subject across sessions.
+
+  Args:
+    dataset: Behavioral choice dataset to fit.
+    agent_fun: JAX agent function to fit.
+    n_params: Number of free parameters in `agent_fun`.
+    subject_ids: Optional subset of subject IDs to fit. Defaults to all
+      subjects in `dataset` (or a single pooled fit when `dataset` has no
+      subject index).
+    seed: Base random seed for parameter initialization.
+    verbose: If True, prints per-subject progress, normalized likelihood, and
+      elapsed time.
+    **fit_kwargs: Additional keyword arguments forwarded to
+      `jax_model_fitting.fit_choice_prediction_model`.
+
+  Returns:
+    Dictionary containing `params_by_subject`, `nll_by_subject`,
+    `normalized_likelihood_by_subject`, and `subject_ids`.
+  """
   expected_shape = fit_kwargs.pop("expected_output_shape", (dataset.n_arms,))
   pooled = not dataset.has_subject_index and subject_ids is None
   if pooled:
@@ -319,11 +338,27 @@ def fit_dataset_subjects(
         " subject IDs."
     )
 
+  if verbose:
+    if pooled:
+      print(
+          f"Fitting pooled dataset ({dataset.n_sessions} sessions,"
+          f" n_params={n_params})...",
+          flush=True,
+      )
+    else:
+      print(
+          f"Fitting {len(target_ids)} subject(s) {list(target_ids)}"
+          f" (n_params={n_params})...",
+          flush=True,
+      )
+
   params_list: list[np.ndarray] = []
   nll_list: list[float] = []
   norm_ll_list: list[float] = []
+  t_start = time.perf_counter()
 
   for idx, sid in enumerate(target_ids):
+    t_subj = time.perf_counter()
     subj_ds = dataset if pooled else dataset.get_subject(sid)
     cp_ds = subj_ds.to_choice_prediction_dataset()
     params, nll = jax_model_fitting.fit_choice_prediction_model(
@@ -332,7 +367,7 @@ def fit_dataset_subjects(
         rng=jax.random.PRNGKey(seed + idx),
         n_params=n_params,
         expected_output_shape=expected_shape,
-        verbose=verbose,
+        verbose=False,
         **fit_kwargs,
     )
     n_trials_total = int(np.sum(np.logical_not(np.asarray(cp_ds.next_ignore))))
@@ -344,6 +379,25 @@ def fit_dataset_subjects(
     params_list.append(np.asarray(params))
     nll_list.append(float(nll))
     norm_ll_list.append(norm_ll)
+
+    if verbose:
+      elapsed = time.perf_counter() - t_subj
+      label = "Pooled" if pooled else f"Subject {sid}"
+      print(
+          f"  [{idx + 1}/{len(target_ids)}] {label}"
+          f" ({subj_ds.n_sessions} sessions, {n_trials_total} trials):"
+          f" norm_ll={norm_ll:.4f}, nll={float(nll):.2f} ({elapsed:.1f}s)",
+          flush=True,
+      )
+
+  if verbose and len(target_ids) > 1:
+    total_elapsed = time.perf_counter() - t_start
+    mean_norm_ll = float(np.nanmean(norm_ll_list))
+    print(
+        f"Finished fitting {len(target_ids)} subjects in"
+        f" {total_elapsed:.1f}s (mean norm_ll={mean_norm_ll:.4f}).",
+        flush=True,
+    )
 
   return {
       "params_by_subject": np.stack(params_list, axis=0),
