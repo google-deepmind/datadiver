@@ -174,6 +174,59 @@ class ParamExplorerAppTest(absltest.TestCase):
     with self.assertRaises(FileNotFoundError):
       session.reload_model_file(fits_json_path=tmp_dir / 'missing.json')
 
+    # Uploading a .py file through the FileUpload widget writes it to disk and
+    # loads the new model into the session.
+    uploaded_src = textwrap.dedent("""\
+        import jax.numpy as jnp
+
+        def uploaded_agent(params, agent_state, choice=None, reward=None):
+          del choice, reward
+          if agent_state is None:
+            return jnp.zeros(2), jnp.zeros(2)
+          return jnp.array([params[0], -params[0]]), agent_state
+        """).encode('utf-8')
+    self.assertEqual(
+        app._extract_uploaded_py_file({
+            'dir/my_upload.py': {
+                'metadata': {'name': 'my_upload.py'},
+                'content': uploaded_src,
+            }
+        }),
+        ('my_upload.py', uploaded_src),
+    )
+    self.assertEqual(
+        app._extract_uploaded_py_file((
+            {
+                'name': 'path/to/my_upload.py',
+                'content': memoryview(uploaded_src),
+            },
+        )),
+        ('my_upload.py', uploaded_src),
+    )
+    self.assertIsNotNone(session._upload_btn)
+    if isinstance(session._upload_btn.value, dict):
+      session._upload_btn.set_trait(
+          'value',
+          {
+              'my_upload.py': {
+                  'metadata': {'name': 'my_upload.py'},
+                  'content': uploaded_src,
+              }
+          },
+      )
+    else:
+      session._upload_btn.set_trait(
+          'value',
+          ({'name': 'my_upload.py', 'content': memoryview(uploaded_src)},),
+      )
+    uploaded_path = tmp_dir / 'my_upload.py'
+    self.assertTrue(uploaded_path.exists())
+    self.assertEqual(session.model_py_path, str(uploaded_path))
+    self.assertIn(
+        'uploaded_agent',
+        [name for _, name in session.model_module.programs],
+    )
+
 
 if __name__ == '__main__':
   absltest.main()
