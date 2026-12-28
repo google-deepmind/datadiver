@@ -1,0 +1,38 @@
+{
+  "template": {
+    "prompt_sampler_type": "TemplatePromptSampler",
+    "probability": 1.0,
+    "template_path": "base_prompt.md",
+    "format_args": {
+      "stage_objective": [
+        ["These programs will be scored based on how well the model reproduces the behavior of that same subject in a held-out dataset. Crucially, they will also be scored based on how understandable they are to your fellow scientists.\n\nThe current program below has emerged from a comprehensive, trial-and-error process designed to find the program that best predicted behavior. The resulting program predicts behavior very accurately; however, this program is unnecessarily complex and very difficult to understand. Your current goal is to develop a simpler program that performs similarly well at predicting behavior, but is simpler and easier to explain to fellow scientists. You will do this by proposing very small changes that simplify the current program and testing the effect of these changes before going on to make further changes.", 1.0]
+      ],
+      "stage_examples": [
+        ["**Example (Micro-Modification - Adding a Comment):**\n```python\n<<<<<<< SEARCH\n  return f\n=======\n  return f  # Final result\n>>>>>>> REPLACE\n```\n\n**Example (Micro-Deletion):**\n```python\n<<<<<<< SEARCH\n  # This temporary variable is no longer needed\n  temp_val = jnp.zeros(1)\n=======\n\n>>>>>>> REPLACE\n```\n\n**Example (Removing a sigmoid):**\n```python\n<<<<<<< SEARCH\n  f = lambda w, z: (jax.nn.sigmoid(w + z), w + z, w + z)\n  return f\n=======\n  f = lambda w, z: (w + z, w + z, w + z)\n  return f\n>>>>>>> REPLACE\n```", 1.0]
+      ],
+      "lazy_prompt": [
+        ["\nYou are diligent and tireless!\nYou NEVER leave comments describing code without implementing it!\nYou always COMPLETELY IMPLEMENT the needed code!", 0.5],
+        ["", 0.5]
+      ],
+      "task_instruction": [
+        ["Focus on simplifying the code while maintaining functionality.", 0.125],
+        ["Focus on creating a slightly simpler model, even if it means sacrificing some functionality.", 0.125],
+        ["Focus on implementing a minor change that can be made to the code that reduces its complexity.", 0.125],
+        ["Refactor the current code to make it easier to parse and modify.", 0.125],
+        ["Remove any comments that no longer apply.", 0.125],
+        ["Remove any commented out lines.", 0.125],
+        ["Propose a single line of code that can be removed from the code so that you can see whether that line was necessary.", 0.125],
+        ["Focus on refactoring the code so that parameter optimization is more efficient.", 0.125]
+      ],
+      "focus_sentence": [
+        ["Also focus on making the code compact and readable, and removing any unused or unnecessary parameters or code.", 0.2],
+        ["", 0.8]
+      ],
+      "trigger_chain_of_thought": [
+        ["\n\nStart with providing a comprehensive explanation for the proposed changes including\n* The specific issue or limitation it addresses.\n* The underlying rationale and expected impact.\n\nYou need to specify this *before providing code*.\n\n", 0.25],
+        ["\n\nStart by writing a detailed code review, suggesting places where design and readability can be improved.", 0.25],
+        ["\n\n", 0.5]
+      ]
+    }
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "template": {
+    "prompt_sampler_type": "TemplatePromptSampler",
+    "probability": 1.0,
+    "template_path": "base_prompt.md",
+    "format_args": {
+      "stage_objective": [
+        ["These programs have parameters that will be fit to the behavior of an individual subject, and will be scored based on how well the model reproduces the behavior of that same subject in a held-out dataset. They will also be scored based on how understandable they are to a fellow scientist.", 1.0]
+      ],
+      "stage_examples": [
+        ["**Example (Changing a variable):**\n```python\n<<<<<<< SEARCH\n  a = 1\n=======\n  a = 2\n>>>>>>> REPLACE\n```\n\n**Example (Adding a Comment):**\n```python\n<<<<<<< SEARCH\n  return f\n=======\n  return f  # Final result\n>>>>>>> REPLACE\n```\n\n**Example (Deleting a line):**\n```python\n<<<<<<< SEARCH\n  # This temporary variable is no longer needed\n  temp_val = jnp.zeros(1)\n=======\n\n>>>>>>> REPLACE\n```\n\n**Example (Adding a sigmoid):**\n```python\n<<<<<<< SEARCH\n  f = lambda w, z: (w + z, w + z, w + z)\n  return f\n=======\n  f = lambda w, z: (jax.nn.sigmoid(w + z), w + z, w + z)\n  return f\n>>>>>>> REPLACE\n```", 1.0]
+      ],
+      "lazy_prompt": [
+        ["\nYou are diligent and tireless!\nYou NEVER leave comments describing code without implementing it!\nYou always COMPLETELY IMPLEMENT the needed code!", 0.5],
+        ["", 0.5]
+      ],
+      "task_instruction": [
+        ["Propose modifications to current cognitive model that combine the strengths of the programs above that achieved high scores on the task.", 0.2],
+        ["Propose modifications to current cognitive model that are likely to improve its performance.", 0.2],
+        ["Suggest a new idea to improve the model that is inspired by your expert knowledge of computational neuroscience and cognitive models in humans and animals.", 0.2],
+        ["Focus on simplifying the code while maintaining high performance, instead of adding new functionality.", 0.2],
+        ["Implement an idea that is not present in the current model, but is commonly used in the literature.", 0.2]
+      ],
+      "focus_sentence": [
+        ["Also focus on making the code compact and readable, and removing any unused or unnecessary parameters or code.", 0.2],
+        ["", 0.8]
+      ],
+      "trigger_chain_of_thought": [
+        ["\n\nStart with providing a comprehensive explanation for the proposed changes including\n* The specific issue or limitation it addresses.\n* The underlying rationale and expected impact.\n\nYou need to specify this *before providing code*.\n\n", 0.5],
+        ["\n\n", 0.5]
+      ]
+    }
+  }
+}
