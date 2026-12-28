@@ -16,8 +16,10 @@
 
 from collections.abc import Mapping, Sequence
 import dataclasses
+import functools
 import itertools
 import json
+import os
 import pathlib
 import time
 from typing import Any, Literal, TypeVar, cast
@@ -33,6 +35,7 @@ import numpy as np
 # zipper_merge_datasets and merge_datasets.
 _DatasetT = TypeVar("_DatasetT", bound=neuro_dataset.NeuroDataset)
 _SENTINEL = object()
+SplitType = Literal["all", "even", "odd"]
 
 format_data_for_next_choice_prediction = (
     choice_prediction_dataset.format_data_for_next_choice_prediction
@@ -53,6 +56,30 @@ def zipper_merge_lists(
     if item_1 is not _SENTINEL:
       zipped_list.append(item_1)
   return zipped_list
+
+
+def get_indices_from_split(split: SplitType, n_items: int) -> list[int]:
+  """Returns zero-based indices selected by a split specification.
+
+  Args:
+    split: Split selector (`'all'`, `'even'`, or `'odd'`).
+    n_items: Total number of items available (`> 0`).
+
+  Returns:
+    Ordered list of selected indices in `[0, n_items)`.
+
+  Raises:
+    ValueError: If `n_items <= 0` or `split` is not a recognized split selector.
+  """
+  if n_items <= 0:
+    raise ValueError(f"n_items must be positive; got {n_items}.")
+  if split == "all":
+    return list(range(n_items))
+  if split == "even":
+    return list(range(0, n_items, 2))
+  if split == "odd":
+    return list(range(1, n_items, 2))
+  raise ValueError(f"Invalid split: {split!r}")
 
 
 def pad_and_concatenate(
@@ -265,10 +292,10 @@ def save_dataset_json(
   path_obj.write_text(text, encoding="utf-8")
 
 
-def load_dataset_json(
-    path: str | pathlib.Path,
+def _read_dataset_json(
+    path: str,
 ) -> neuro_dataset.BehavioralChoiceDataset:
-  """Loads a `BehavioralChoiceDataset` from a standardized JSON file."""
+  """Parses a `BehavioralChoiceDataset` from a standardized JSON file."""
   text = pathlib.Path(path).read_text(encoding="utf-8")
   payload = json.loads(text)
   task_type = payload.get("task_type")
@@ -292,6 +319,105 @@ def load_dataset_json(
       task_type=neuro_dataset.to_task_type(task_type),
       has_subject_index=has_subject_index,
   )
+
+
+@functools.lru_cache(maxsize=8)
+def _load_cached_dataset_json(
+    resolved_path: str,
+    modified_time_ns: int,
+    file_size_bytes: int,
+    inode: int,
+) -> neuro_dataset.BehavioralChoiceDataset:
+  """Loads and caches a read-only dataset JSON keyed on file metadata."""
+  del modified_time_ns, file_size_bytes, inode
+  dataset = _read_dataset_json(resolved_path)
+  for leaf in jax.tree_util.tree_leaves(dataset.dictionary):
+    if isinstance(leaf, np.ndarray):
+      leaf.setflags(write=False)
+  return dataset
+
+
+def load_dataset_json(
+    path: str | os.PathLike[str],
+    *,
+    subject_i: int | None = None,
+    split: SplitType | None = None,
+    max_subjects: int | None = None,
+    use_cache: bool = True,
+) -> neuro_dataset.BehavioralChoiceDataset:
+  """Loads a full, single-subject, or split-filtered dataset from JSON.
+
+  Args:
+    path: Path to a standardized dataset JSON file (created with
+      `save_dataset_json`).
+    subject_i: Optional zero-based subject index to extract, or `None` to return
+      all/split subjects.
+    split: Optional subject split selector (`'all'`, `'even'`, or `'odd'`) used
+      when `subject_i` is `None`. When both `split` and `max_subjects` are
+      `None`, returns the full dataset directly.
+    max_subjects: Optional positive cap on the number of returned subjects when
+      `subject_i` is `None`.
+    use_cache: If True (default), caches the parsed full dataset in an LRU cache
+      keyed on resolved path, file modification time, size, and inode. Cached
+      NumPy arrays are marked read-only.
+
+  Returns:
+    The requested `BehavioralChoiceDataset`.
+
+  Raises:
+    ValueError: If `path` is empty, `max_subjects` is non-positive, the
+      requested `split` selects no subjects, or the JSON payload is missing
+      required fields.
+    FileNotFoundError: If `path` does not exist on disk.
+    IndexError: If `subject_i` is out of range for the dataset's subjects.
+  """
+  raw_path = os.fspath(path).strip()
+  if not raw_path:
+    raise ValueError(
+        "path must be a non-empty path to a standardized dataset JSON file."
+    )
+  if max_subjects is not None and max_subjects <= 0:
+    raise ValueError(f"max_subjects must be positive; got {max_subjects}.")
+
+  path_obj = pathlib.Path(raw_path)
+  if not path_obj.is_file():
+    raise FileNotFoundError(f"Dataset JSON not found: {path_obj}")
+
+  if use_cache:
+    resolved_path = path_obj.resolve()
+    file_stat = resolved_path.stat()
+    full_dataset = _load_cached_dataset_json(
+        str(resolved_path),
+        file_stat.st_mtime_ns,
+        file_stat.st_size,
+        file_stat.st_ino,
+    )
+  else:
+    full_dataset = _read_dataset_json(str(path_obj))
+
+  available_ids = full_dataset.subject_ids
+  if subject_i is not None:
+    if 0 <= subject_i < len(available_ids):
+      return full_dataset.get_subject(available_ids[subject_i])
+    raise IndexError(
+        f"Subject index {subject_i} out of range for"
+        f" {len(available_ids)} subjects."
+    )
+
+  if split is None and max_subjects is None:
+    return full_dataset
+
+  indices = get_indices_from_split(
+      "all" if split is None else split, len(available_ids)
+  )
+  if max_subjects is not None:
+    indices = indices[:max_subjects]
+  if not indices:
+    raise ValueError(
+        f"Split {split!r} selected 0 subjects from"
+        f" {len(available_ids)} available."
+    )
+  return full_dataset.filter_by_subjects([available_ids[i] for i in indices])
 
 
 def fit_dataset_subjects(
@@ -415,6 +541,7 @@ def make_synthetic_neuro_dataset(
     n_subjects: int | None = None,
     reward_type: Literal["binary", "continuous"] = "binary",
     extra_fields: Sequence[str] = (),
+    shifted_extra_fields: Sequence[str] = (),
     task_type: neuro_dataset.TaskType | None = None,
     seed: int = 42,
 ) -> neuro_dataset.BehavioralChoiceDataset:
@@ -444,6 +571,8 @@ def make_synthetic_neuro_dataset(
   }
   for field in extra_fields:
     dictionary[field] = rng.integers(0, 2, size=(n_sessions, n_trials))
+  for field in shifted_extra_fields:
+    dictionary[field] = rng.integers(0, 2, size=(n_sessions, n_trials))
 
   sig_list = [
       neuro_dataset.ArgSpec(
@@ -458,6 +587,10 @@ def make_synthetic_neuro_dataset(
   for field in extra_fields:
     sig_list.append(
         neuro_dataset.ArgSpec(name=field, dtype="int", should_shift=False)
+    )
+  for field in shifted_extra_fields:
+    sig_list.append(
+        neuro_dataset.ArgSpec(name=field, dtype="int", should_shift=True)
     )
 
   return neuro_dataset.BehavioralChoiceDataset(

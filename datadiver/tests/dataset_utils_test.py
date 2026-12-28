@@ -16,6 +16,7 @@
 
 import dataclasses
 import json
+import os
 import pathlib
 from typing import Any
 from absl.testing import absltest
@@ -581,6 +582,225 @@ class DatasetUtilsTest(parameterized.TestCase):
     )
     self.assertEqual(single_choice_override.agent_signature, override_sig)
     self.assertEqual(single_choice_override.task_type, 'two_armed_bandit')
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='all',
+          split='all',
+          n_items=6,
+          expected=[0, 1, 2, 3, 4, 5],
+      ),
+      dict(testcase_name='even', split='even', n_items=6, expected=[0, 2, 4]),
+      dict(testcase_name='odd', split='odd', n_items=6, expected=[1, 3, 5]),
+  )
+  def test_get_indices_from_split(
+      self, split: dataset_utils.SplitType, n_items: int, expected: list[int]
+  ):
+    self.assertEqual(
+        dataset_utils.get_indices_from_split(split, n_items), expected
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='unknown', split='unsupported_split'),
+      dict(testcase_name='every4th', split='every4th'),
+      dict(testcase_name='zero', split=0),
+      dict(testcase_name='quoted', split='"even"'),
+  )
+  def test_get_indices_from_split_invalid_raises_value_error(self, split: Any):
+    with self.assertRaisesRegex(ValueError, 'Invalid split'):
+      dataset_utils.get_indices_from_split(split, 5)
+
+  def test_get_indices_from_split_non_positive_n_items_raises(self):
+    with self.assertRaisesRegex(ValueError, 'n_items must be positive'):
+      dataset_utils.get_indices_from_split('all', 0)
+
+  def test_make_synthetic_neuro_dataset_shifted_extra_fields(self):
+    twostep_ds = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=2,
+        n_trials=8,
+        shifted_extra_fields=('outcome',),
+        task_type='twostep',
+        seed=3,
+    )
+    outcome_spec = next(
+        spec for spec in twostep_ds.agent_signature if spec.name == 'outcome'
+    )
+    self.assertTrue(outcome_spec.should_shift)
+    cp_ds = twostep_ds.to_choice_prediction_dataset()
+    np.testing.assert_array_equal(
+        cp_ds.inputs['outcome'], twostep_ds.dictionary['outcome'][:, :-1]
+    )
+
+  def test_load_dataset_json_single_subject(self):
+    temp_dir = pathlib.Path(self.create_tempdir().full_path)
+    source = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=12,
+        n_trials=30,
+        n_choices=2,
+        n_subjects=6,
+        task_type='two_armed_bandit',
+        seed=7,
+    )
+    json_path = temp_dir / 'cohort.json'
+    dataset_utils.save_dataset_json(source, json_path)
+
+    subject_two = dataset_utils.load_dataset_json(json_path, subject_i=2)
+    self.assertEqual(subject_two.subject_ids, (2,))
+    self.assertEqual(subject_two.n_sessions, 2)
+    np.testing.assert_array_equal(
+        subject_two.dictionary['choice'],
+        source.get_subject(2).dictionary['choice'],
+    )
+    with self.assertRaisesRegex(IndexError, 'out of range'):
+      dataset_utils.load_dataset_json(json_path, subject_i=99)
+    with self.assertRaisesRegex(IndexError, 'out of range'):
+      dataset_utils.load_dataset_json(json_path, subject_i=-1)
+
+    custom_dataset = neuro_dataset.BehavioralChoiceDataset(
+        dictionary={
+            'choice': np.zeros((4, 8), dtype=int),
+            'reward': np.ones((4, 8), dtype=int),
+            'subject_id': np.array([10, 10, 25, 25], dtype=int),
+        },
+        has_subject_index=True,
+        task_type='two_armed_bandit',
+    )
+    non_seq_path = temp_dir / 'non_seq.json'
+    dataset_utils.save_dataset_json(custom_dataset, non_seq_path)
+    self.assertEqual(
+        dataset_utils.load_dataset_json(non_seq_path, subject_i=1).subject_ids,
+        (25,),
+    )
+    with self.assertRaisesRegex(IndexError, 'out of range'):
+      dataset_utils.load_dataset_json(non_seq_path, subject_i=25)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='even',
+          split='even',
+          max_subjects=None,
+          expected_ids=(0, 2, 4),
+      ),
+      dict(
+          testcase_name='odd',
+          split='odd',
+          max_subjects=None,
+          expected_ids=(1, 3, 5),
+      ),
+      dict(
+          testcase_name='capped_even',
+          split='even',
+          max_subjects=2,
+          expected_ids=(0, 2),
+      ),
+      dict(
+          testcase_name='capped_all',
+          split=None,
+          max_subjects=3,
+          expected_ids=(0, 1, 2),
+      ),
+  )
+  def test_load_dataset_json_split_and_max_subjects(
+      self,
+      split: dataset_utils.SplitType | None,
+      max_subjects: int | None,
+      expected_ids: tuple[int, ...],
+  ):
+    temp_dir = pathlib.Path(self.create_tempdir().full_path)
+    source = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=12,
+        n_trials=20,
+        n_choices=2,
+        n_subjects=6,
+        task_type='two_armed_bandit',
+        seed=7,
+    )
+    json_path = temp_dir / 'cohort.json'
+    dataset_utils.save_dataset_json(source, json_path)
+
+    subset = dataset_utils.load_dataset_json(
+        json_path, split=split, max_subjects=max_subjects
+    )
+    self.assertEqual(subset.subject_ids, expected_ids)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='zero', max_subjects=0),
+      dict(testcase_name='negative', max_subjects=-2),
+  )
+  def test_load_dataset_json_non_positive_max_subjects_raises(
+      self, max_subjects: int
+  ):
+    temp_dir = pathlib.Path(self.create_tempdir().full_path)
+    source = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=4, n_trials=10, n_subjects=2, seed=7
+    )
+    json_path = temp_dir / 'cohort.json'
+    dataset_utils.save_dataset_json(source, json_path)
+    with self.assertRaisesRegex(ValueError, 'max_subjects must be positive'):
+      dataset_utils.load_dataset_json(json_path, max_subjects=max_subjects)
+
+  def test_load_dataset_json_empty_split_raises_value_error(self):
+    temp_dir = pathlib.Path(self.create_tempdir().full_path)
+    single_session_no_sid = neuro_dataset.BehavioralChoiceDataset(
+        dictionary={
+            'choice': np.zeros((1, 8), dtype=int),
+            'reward': np.ones((1, 8), dtype=int),
+        },
+        has_subject_index=False,
+        task_type='two_armed_bandit',
+    )
+    json_path = temp_dir / 'single_no_sid.json'
+    dataset_utils.save_dataset_json(single_session_no_sid, json_path)
+    with self.assertRaisesRegex(ValueError, 'selected 0 subjects'):
+      dataset_utils.load_dataset_json(json_path, split='odd')
+
+  def test_load_dataset_json_cache_and_path_errors(self):
+    temp_dir = pathlib.Path(self.create_tempdir().full_path)
+    with self.assertRaisesRegex(ValueError, 'non-empty path'):
+      dataset_utils.load_dataset_json('   ')
+    with self.assertRaisesRegex(FileNotFoundError, 'does_not_exist.json'):
+      dataset_utils.load_dataset_json(temp_dir / 'does_not_exist.json')
+
+    first_dataset = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=4, n_trials=10, n_subjects=2, seed=1
+    )
+    json_path = temp_dir / 'cached.json'
+    dataset_utils.save_dataset_json(first_dataset, json_path)
+    orig_mtime_ns = json_path.stat().st_mtime_ns
+
+    uncached_1 = dataset_utils.load_dataset_json(json_path, use_cache=False)
+    uncached_2 = dataset_utils.load_dataset_json(json_path, use_cache=False)
+    self.assertIsNot(uncached_1, uncached_2)
+
+    cached_1 = dataset_utils.load_dataset_json(json_path)
+    cached_2 = dataset_utils.load_dataset_json(json_path)
+    self.assertIs(cached_1, cached_2)
+    with self.assertRaisesRegex(ValueError, 'read-only'):
+      cached_1.dictionary['choice'][0, 0] = 99
+
+    no_sid_dataset = neuro_dataset.BehavioralChoiceDataset(
+        dictionary={
+            'choice': np.zeros((2, 8), dtype=int),
+            'reward': np.ones((2, 8), dtype=int),
+        },
+        has_subject_index=False,
+        task_type='two_armed_bandit',
+    )
+    no_sid_path = temp_dir / 'no_sid.json'
+    dataset_utils.save_dataset_json(no_sid_dataset, no_sid_path)
+    sliced_view = dataset_utils.load_dataset_json(no_sid_path, subject_i=0)
+    with self.assertRaisesRegex(ValueError, 'read-only'):
+      sliced_view.dictionary['choice'][0, 0] = 1
+
+    second_dataset = dataset_utils.make_synthetic_neuro_dataset(
+        n_sessions=6, n_trials=10, n_subjects=3, seed=2
+    )
+    dataset_utils.save_dataset_json(second_dataset, json_path)
+    os.utime(json_path, ns=(orig_mtime_ns, orig_mtime_ns))
+
+    cached_3 = dataset_utils.load_dataset_json(json_path)
+    self.assertIsNot(cached_1, cached_3)
+    self.assertEqual(cached_3.n_subjects, 3)
 
 
 if __name__ == '__main__':
