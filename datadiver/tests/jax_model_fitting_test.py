@@ -900,7 +900,7 @@ class ParallelSessionsTest(parameterized.TestCase):
     self.assertIn('agent_state', predictions)
     for key, val in predictions.items():
       self.assertTrue(
-          np.all(np.isfinite(val)),
+          np.all(np.isfinite(val)),  # pyrefly: ignore[no-matching-overload]
           f'Predictions for {key} contain non-finite values.',
       )
 
