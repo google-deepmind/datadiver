@@ -22,7 +22,7 @@ namespace where they are used.
 """
 
 import functools
-from typing import Any, Dict, Optional, Protocol, Tuple
+from typing import Any, Dict, Literal, Optional, Protocol, Tuple
 
 import chex
 from datadiver.library import choice_prediction_dataset
@@ -513,6 +513,7 @@ def fit_choice_prediction_model(
     convergence_thresh_grad_descent: float = 1e-6,
     verbose: bool = True,
     is_lbfgs: bool = True,
+    fallback_behavior: Literal['fail', 'return_best'] = 'fail',
 ) -> Tuple[chex.Array, float]:
   """Finds best parameters for a choice prediction model given a dataset.
 
@@ -547,6 +548,10 @@ def fit_choice_prediction_model(
       `value_fn`). If True, each attempt takes single steps until the gradient
       is small. If False, it takes epochs of n_steps_per_epoch_grad_descent
       steps until the score stops changing.
+    fallback_behavior: Controls behavior when max_attempts_grad_descent is
+      reached without reaching n_converged_to_best fits for the best score.
+      Options are 'fail' (raise ValueError, default) or 'return_best' (return
+      the best parameters and score found across all attempts).
 
   Returns:
     A tuple of the best parameters and the best score.
@@ -597,13 +602,22 @@ def fit_choice_prediction_model(
     )
 
   if n_converged < n_converged_to_best:
-    raise ValueError(
-        f'Found only {n_converged} fits that converged to the best score. '
-        f'This is less than the target of {n_converged_to_best}.  We have '
-        f'reached the maximum number of tries {max_attempts_grad_descent}, so'
-        f' stopping. Scores were: {np.sort(np.array(scores))}. Best params'
-        f' were: {best_params}'
-    )
+    if fallback_behavior == 'fail':
+      raise ValueError(
+          f'Found only {n_converged} fits that converged to the best score. '
+          f'This is less than the target of {n_converged_to_best}.  We have '
+          f'reached the maximum number of tries {max_attempts_grad_descent}, so'
+          f' stopping. Scores were: {np.sort(np.array(scores))}. Best params'
+          f' were: {best_params}'
+      )
+    elif fallback_behavior != 'return_best':
+      raise ValueError(f'Unknown fallback_behavior: {fallback_behavior}')
+    elif verbose:
+      print(
+          f'Found only {n_converged} fits that converged to the best score '
+          f'(target {n_converged_to_best}) after {max_attempts_grad_descent} '
+          'tries; returning best fit found.'
+      )
 
   if best_params is None:
     raise ValueError(
@@ -629,6 +643,7 @@ def choice_prediction_twofold_crossvalidation(
     is_eval: bool = False,
     optimizer: optax.GradientTransformation = optax.lbfgs(),
     is_lbfgs: bool = True,
+    fallback_behavior: Literal['fail', 'return_best'] | None = None,
 ) -> Tuple[Optional[float], Dict[str, Any]]:
   """Performs even-odd two-fold cross validation on a dataset.
 
@@ -661,6 +676,9 @@ def choice_prediction_twofold_crossvalidation(
     is_eval: Whether to evaluate the model.
     optimizer: The optimizer to use. Defaults to L-BFGS.
     is_lbfgs: Whether the optimizer is L-BFGS.
+    fallback_behavior: Optional fallback behavior forwarded to
+      `fit_choice_prediction_model` ('fail' or 'return_best'); None uses the
+      default behavior of `fit_choice_prediction_model`.
 
   Returns:
     A tuple of the normalized likelihood and a summary dictionary containing
@@ -674,39 +692,29 @@ def choice_prediction_twofold_crossvalidation(
 
   dataset0, dataset1 = split_choice_prediction_dataset(dataset)
 
+  fit_kwargs: dict[str, Any] = {
+      'optimizer': optimizer,
+      'n_params': n_params,
+      'n_converged_to_best': n_converged_to_best,
+      'score_match_eps': score_match_eps,
+      'convergence_thresh_grad_descent': convergence_thresh_grad_descent,
+      'n_steps_per_epoch_grad_descent': n_steps_per_epoch_grad_descent,
+      'n_epochs_grad_descent': n_epochs_grad_descent,
+      'max_attempts_grad_descent': max_attempts_grad_descent,
+      'expected_output_shape': expected_output_shape,
+      'verbose': verbose,
+      'is_lbfgs': is_lbfgs,
+  }
+  if fallback_behavior is not None:
+    fit_kwargs['fallback_behavior'] = fallback_behavior
+
   subrng1, subrng2, _ = jax.random.split(rng, 3)
   params0, train_score0 = fit_choice_prediction_model(
-      agent_fun,
-      dataset0,
-      subrng1,
-      optimizer=optimizer,
-      n_params=n_params,
-      n_converged_to_best=n_converged_to_best,
-      score_match_eps=score_match_eps,
-      convergence_thresh_grad_descent=convergence_thresh_grad_descent,
-      n_steps_per_epoch_grad_descent=n_steps_per_epoch_grad_descent,
-      n_epochs_grad_descent=n_epochs_grad_descent,
-      max_attempts_grad_descent=max_attempts_grad_descent,
-      expected_output_shape=expected_output_shape,
-      verbose=verbose,
-      is_lbfgs=is_lbfgs,
+      agent_fun, dataset0, subrng1, **fit_kwargs
   )
 
   params1, train_score1 = fit_choice_prediction_model(
-      agent_fun,
-      dataset1,
-      subrng2,
-      optimizer=optimizer,
-      n_params=n_params,
-      n_converged_to_best=n_converged_to_best,
-      score_match_eps=score_match_eps,
-      convergence_thresh_grad_descent=convergence_thresh_grad_descent,
-      n_steps_per_epoch_grad_descent=n_steps_per_epoch_grad_descent,
-      n_epochs_grad_descent=n_epochs_grad_descent,
-      max_attempts_grad_descent=max_attempts_grad_descent,
-      expected_output_shape=expected_output_shape,
-      verbose=verbose,
-      is_lbfgs=is_lbfgs,
+      agent_fun, dataset1, subrng2, **fit_kwargs
   )
 
   if is_eval:
@@ -775,12 +783,12 @@ def choice_prediction_twofold_crossvalidation(
     })
 
   if (norm_ll < 0) or (norm_ll > 1):
-    norm_ll = None
     if verbose:
-      print((
+      print(
           f'Normalized likelihood is outside of [0, 1] (got {norm_ll}).'
-          'Returning None.'
-      ))
+          ' Returning None.'
+      )
+    norm_ll = None
 
   return norm_ll, summary
 
