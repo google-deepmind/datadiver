@@ -394,6 +394,77 @@ class SyntheticDataTest(parameterized.TestCase):
     self.assertEqual(ds2.dictionary['choice'].shape, (n_sessions, 2))
     self.assertTrue(np.all(ds2.dictionary['choice'] == 1))
 
+  def test_crossfold_validation_handles_empty_fold(self):
+    single_session = neuro_dataset.NeuroDataset(
+        dictionary={
+            'choice': np.array([[0, 1, 0, 1]], dtype=int),
+            'reward': np.array([[1, 0, 1, 0]], dtype=int),
+            'scalars': np.full((1, 4, 2), 0.5, dtype=np.float32),
+            'scalar_names': ['reward_probs0', 'reward_probs1'],
+        },
+        task_type='two_armed_bandit',
+    )
+    empty_fold = single_session.slice(lambda x: x[1::2])
+    env_fn = lambda ds, seed: synthetic_data.environment_from_dataset(
+        ds, rng_seed=seed
+    )
+
+    def _bias_agent(*, params, agent_state, **unused_kwargs):
+      return jnp.array([-params[0], params[0]]), agent_state
+
+    synth_from_0 = synthetic_data.generate_crossfold_validation_dataset(
+        agentfun=_bias_agent,
+        params_to_apply_to_dataset_1=jnp.array([-20.0]),
+        params_to_apply_to_dataset_0=jnp.array([20.0]),
+        dataset0=single_session,
+        dataset1=empty_fold,
+        rng_key=jax.random.PRNGKey(0),
+        environment_from_dataset_fn=env_fn,
+        include_original_scalars=True,
+    )
+    self.assertEqual(synth_from_0.dictionary['choice'].shape, (1, 4))
+    self.assertTrue(np.all(synth_from_0.dictionary['choice'][:, 1:] == 1))
+    self.assertEqual(
+        synth_from_0.dictionary['scalar_names'],
+        ['reward_probs0', 'reward_probs1'],
+    )
+
+    synth_from_1 = synthetic_data.generate_crossfold_validation_dataset(
+        agentfun=_bias_agent,
+        params_to_apply_to_dataset_1=jnp.array([20.0]),
+        params_to_apply_to_dataset_0=jnp.array([-20.0]),
+        dataset0=empty_fold,
+        dataset1=single_session,
+        rng_key=jax.random.PRNGKey(0),
+        environment_from_dataset_fn=env_fn,
+        include_original_scalars=True,
+    )
+    self.assertEqual(synth_from_1.dictionary['choice'].shape, (1, 4))
+    self.assertTrue(np.all(synth_from_1.dictionary['choice'][:, 1:] == 1))
+
+    empty_without_reward = neuro_dataset.BehavioralChoiceDataset(dictionary={})
+    synth_no_reward = synthetic_data.generate_crossfold_validation_dataset(
+        agentfun=_bias_agent,
+        params_to_apply_to_dataset_1=jnp.array([-20.0]),
+        params_to_apply_to_dataset_0=jnp.array([20.0]),
+        dataset0=single_session,
+        dataset1=empty_without_reward,
+        rng_key=jax.random.PRNGKey(0),
+        environment_from_dataset_fn=env_fn,
+    )
+    self.assertEqual(synth_no_reward.dictionary['choice'].shape, (1, 4))
+
+    with self.assertRaisesRegex(ValueError, 'At least one fold'):
+      synthetic_data.generate_crossfold_validation_dataset(
+          agentfun=_bias_agent,
+          params_to_apply_to_dataset_1=jnp.array([20.0]),
+          params_to_apply_to_dataset_0=jnp.array([-20.0]),
+          dataset0=empty_fold,
+          dataset1=empty_fold,
+          rng_key=jax.random.PRNGKey(0),
+          environment_from_dataset_fn=env_fn,
+      )
+
 
 if __name__ == '__main__':
   absltest.main()

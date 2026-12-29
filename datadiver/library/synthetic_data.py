@@ -1213,16 +1213,41 @@ def generate_crossfold_validation_dataset(
     add_probs_and_state_to_scalars: bool = False,
     include_original_scalars: bool = False,
 ) -> types.BehavioralChoiceDataset:
-  """Generates a crossfold validation dataset from two dataset folds."""
+  """Generates a crossfold validation dataset from two dataset folds.
+
+  If one fold has zero sessions (for example, splitting a single-session subject
+  into even/odd folds), only the non-empty fold is simulated.
+
+  Args:
+    agentfun: Agent step function `(params, agent_state, **obs) -> (logits,
+      new_state)`.
+    params_to_apply_to_dataset_1: Agent parameters used to simulate `dataset1`.
+    params_to_apply_to_dataset_0: Agent parameters used to simulate `dataset0`.
+    dataset0: First fold of reference sessions.
+    dataset1: Second fold of reference sessions.
+    rng_key: JAX PRNG key for simulation.
+    environment_from_dataset_fn: Callable `(dataset, rng_seed) -> environment`.
+    init_agent_state: Optional initial agent state.
+    add_probs_and_state_to_scalars: Whether to append choice probabilities and
+      agent state to scalars.
+    include_original_scalars: Whether to copy `scalars` and `scalar_names` from
+      each reference fold.
+
+  Returns:
+    Simulated `BehavioralChoiceDataset` combining the non-empty fold(s).
+
+  Raises:
+    ValueError: If both `dataset0` and `dataset1` have zero sessions.
+  """
   subkey0, subkey1 = jax.random.split(rng_key, 2)
-  scalar_names_to_add = (
-      dataset1.dictionary['scalar_names'] if include_original_scalars else None
-  )
 
   def _run_fold(ds, params, key):
     env = environment_from_dataset_fn(ds, 0)
     n_sessions, n_trials = ds.dictionary['reward'].shape
     scalars = ds.dictionary['scalars'] if include_original_scalars else None
+    scalar_names = (
+        ds.dictionary['scalar_names'] if include_original_scalars else None
+    )
     return generate_synthetic_dataset(
         agent_fun=agentfun,
         agent_params=params,
@@ -1234,10 +1259,21 @@ def generate_crossfold_validation_dataset(
         init_agent_state=init_agent_state,
         add_probs_and_state_to_scalars=add_probs_and_state_to_scalars,
         scalars_to_add=scalars,
-        scalar_names_to_add=scalar_names_to_add,
+        scalar_names_to_add=scalar_names,
         agent_signature=getattr(ds, 'agent_signature', None),
         task_type=ds.task_type,
     )
+
+  n_sessions_0 = dataset0.n_sessions
+  n_sessions_1 = dataset1.n_sessions
+  if n_sessions_0 == 0 and n_sessions_1 == 0:
+    raise ValueError(
+        'At least one fold must have positive n_sessions; got 0 for both.'
+    )
+  if n_sessions_1 == 0:
+    return _run_fold(dataset0, params_to_apply_to_dataset_0, subkey1)
+  if n_sessions_0 == 0:
+    return _run_fold(dataset1, params_to_apply_to_dataset_1, subkey0)
 
   synth_dataset_1 = _run_fold(dataset1, params_to_apply_to_dataset_1, subkey0)
   synth_dataset_0 = _run_fold(dataset0, params_to_apply_to_dataset_0, subkey1)
