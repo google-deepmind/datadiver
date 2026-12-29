@@ -1062,6 +1062,51 @@ class LbfgsTest(absltest.TestCase):
     opt_loop.assert_called_once()
     self.assertFalse(opt_loop.call_args.kwargs['is_lbfgs'])
 
+  def test_fit_fallback_behavior_return_best_vs_default_fail(self):
+    opt_loop = mock.Mock(
+        side_effect=[
+            (jnp.array([1.0, 2.0]), jnp.array(10.0)),
+            (jnp.array([3.0, 4.0]), jnp.array(5.0)),
+        ]
+    )
+    with mock.patch.object(
+        jax_model_fitting, '_run_optimization_loop', opt_loop
+    ):
+      params, score = jax_model_fitting.fit_choice_prediction_model(
+          agent_fun=_agent,
+          dataset=_make_dataset(),
+          n_params=2,
+          max_attempts_grad_descent=1,
+          n_converged_to_best=2,
+          score_match_eps=1e-6,
+          fallback_behavior='return_best',
+          verbose=False,
+      )
+    np.testing.assert_allclose(params, np.array([3.0, 4.0]))
+    self.assertAlmostEqual(score, 5.0)
+
+    opt_loop_fail = mock.Mock(
+        side_effect=[
+            (jnp.array([1.0, 2.0]), jnp.array(10.0)),
+            (jnp.array([3.0, 4.0]), jnp.array(5.0)),
+        ]
+    )
+    with mock.patch.object(
+        jax_model_fitting, '_run_optimization_loop', opt_loop_fail
+    ):
+      with self.assertRaisesRegex(
+          ValueError, 'Found only 1 fits that converged to the best score'
+      ):
+        jax_model_fitting.fit_choice_prediction_model(
+            agent_fun=_agent,
+            dataset=_make_dataset(),
+            n_params=2,
+            max_attempts_grad_descent=1,
+            n_converged_to_best=2,
+            score_match_eps=1e-6,
+            verbose=False,
+        )
+
 
 if __name__ == '__main__':
   absltest.main()
