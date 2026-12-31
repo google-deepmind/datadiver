@@ -89,17 +89,34 @@ def pad_and_concatenate(
   if not arrays:
     raise ValueError("arrays must not be empty.")
   np_arrays = [np.asarray(arr) for arr in arrays]
-  max_shape = np.max([arr.shape for arr in np_arrays], axis=0)
-  padded = []
+  ndim = np_arrays[0].ndim
+  if any(arr.ndim != ndim for arr in np_arrays):
+    raise ValueError("All arrays must have the same number of dimensions.")
+  if not -ndim <= axis < ndim:
+    raise ValueError(f"Invalid axis {axis} for {ndim}-dimensional arrays.")
+  axis %= ndim
+
+  shape = [max(sizes) for sizes in zip(*(a.shape for a in np_arrays))]
+  shape[axis] = sum(arr.shape[axis] for arr in np_arrays)
+  result = np.empty(shape, dtype=np.result_type(*np_arrays))
+  start = 0
   for arr in np_arrays:
-    pad_width = [
-        (0, int(max_shape[i] - arr.shape[i])) if i != axis else (0, 0)
-        for i in range(len(arr.shape))
-    ]
-    padded.append(
-        np.pad(arr, pad_width, mode="constant", constant_values=pad_value)
-    )
-  return np.concatenate(padded, axis=axis)
+    stop = start + arr.shape[axis]
+    block = result[(slice(None),) * axis + (slice(start, stop),)]
+    if arr.shape == block.shape:
+      block[...] = arr
+    elif arr.dtype == result.dtype and np.isscalar(pad_value):
+      # Write directly into the final array instead of retaining a padded
+      # copy of every session until concatenation.
+      block.fill(pad_value)
+      block[tuple(slice(n) for n in arr.shape)] = arr
+    else:
+      # Preserve per-axis constants and casting to the input dtype before
+      # promotion, with at most one padded input alive at a time.
+      pad_width = [(0, m - n) for m, n in zip(block.shape, arr.shape)]
+      block[...] = np.pad(arr, pad_width, constant_values=pad_value)
+    start = stop
+  return result
 
 
 def padding_matrix(dictionary: Mapping[str, Any]) -> np.ndarray | None:
