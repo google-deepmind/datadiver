@@ -342,6 +342,38 @@ class DatasetUtilsTest(parameterized.TestCase):
           **_FAST_FIT_KWARGS,
       )
 
+  def test_pad_and_concatenate_negative_axis(self):
+    a = np.arange(6).reshape(2, 3)[:, ::-1]
+    b = np.array([[8], [9], [10]])
+    empty = np.empty((1, 0), dtype=a.dtype)
+    actual = dataset_utils.pad_and_concatenate([a, empty, b], axis=-1)
+    np.testing.assert_array_equal(
+        actual, [[2, 1, 0, 8], [5, 4, 3, 9], [-1, -1, -1, 10]]
+    )
+
+  def test_pad_and_concatenate_casts_padding_before_dtype_promotion(self):
+    arrays = [
+        np.array([[1]], dtype=np.int32),
+        np.array([[2, 3]], dtype=np.float32),
+    ]
+    result = dataset_utils.pad_and_concatenate(arrays, pad_value=0.5)
+    self.assertEqual(result.dtype, np.result_type(*arrays))
+    np.testing.assert_array_equal(result, [[1, 0], [2, 3]])
+
+  def test_pad_and_concatenate_per_axis_constants(self):
+    a = np.ones((1, 2, 1))
+    b = np.zeros((2, 1, 3))
+    pads = [(1, 2), (3, 4), (5, 6)]
+    actual = dataset_utils.pad_and_concatenate([a, b], axis=1, pad_value=pads)
+    expected = np.concatenate(
+        [
+            np.pad(a, [(0, 1), (0, 0), (0, 2)], constant_values=pads),
+            b,
+        ],
+        axis=1,
+    )
+    np.testing.assert_array_equal(actual, expected)
+
   def test_merge_datasets_mismatched_trial_lengths(self):
     ds0 = dataset_utils.make_synthetic_neuro_dataset(
         n_sessions=2,
