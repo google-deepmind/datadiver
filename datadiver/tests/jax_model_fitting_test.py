@@ -81,8 +81,36 @@ class ProcessOneTrial(parameterized.TestCase):
       )
       self.assertEqual(agent_state_val, new_ll_state[1])
 
+  def test_array_state_under_jax_transformations(self):
+    trial = choice_prediction_dataset.ChoicePredictionDataset(
+        inputs={'choice': jnp.array(1), 'reward': jnp.array(0)},
+        next_choice=jnp.array(0),
+        next_ignore=jnp.array(0),
+    )
+
+    def agent(*, agent_state, **kwargs):
+      del kwargs
+      return jnp.zeros(2), agent_state * 2
+
+    def update(state):
+      (_, next_state), _ = jax_model_fitting._process_one_trial_step(
+          (0.0, state),
+          trial,
+          agent_fun=agent,
+          params=None,
+          expected_output_shape=(2,),
+          compute_predictions=False,
+      )
+      return next_state
+
+    states = jnp.array([1.0, 3.0])
+    np.testing.assert_array_equal(jax.jit(update)(states), [2.0, 6.0])
+    np.testing.assert_array_equal(jax.vmap(update)(states), [2.0, 6.0])
+    self.assertEqual(jax.grad(update)(1.0), 2.0)
+
   @parameterized.parameters([
       dict(returned_state=12),
+      dict(returned_state={}),
       dict(returned_state=None),
       dict(returned_state=[]),
       dict(returned_state='some string'),
