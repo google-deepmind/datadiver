@@ -119,7 +119,9 @@ def _process_one_trial_step(
       agent_state=current_agent_state,
       **dataset.inputs,
   )
-  if not isinstance(next_agent_state, chex.Array):
+  # Array tracers pass JAX's runtime instance check even when the typing
+  # union used by chex.Array only checks subclass relationships.
+  if not isinstance(next_agent_state, (jax.Array, chex.Array)):
     raise ValueError(
         'The agent state returned by the agent function must be a Chex array,'
         f' not {next_agent_state}.'
